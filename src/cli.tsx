@@ -8,14 +8,19 @@
 //   aulvero update                install the newest Aulvero
 //   aulvero config [get|set]      settings
 //   aulvero doctor                check the installation
+//   aulvero live                  practise for CAM (the Continuous Autonomous Model)
 
 import { fstatSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 import { render } from "ink";
 
 import { HOME, loadSettings, paths, saveSettings, setSetting, SETTING_HELP, State, type Settings } from "./config.js";
 import { logoAnsi } from "./logo.js";
 import { cacheFolder, folderSize, installed, listRemote, newestChat, removeModel, resolveModel } from "./models.js";
+import { chooseDtype, Engine } from "./engine.js";
+import { runLive } from "./live.js";
 import { printAnswer } from "./print.js";
 import { Runtime } from "./runtime.js";
 import { lastSession, type Session } from "./session.js";
@@ -49,6 +54,7 @@ Commands
   aulvero update                 install the newest Aulvero
   aulvero config                 show settings   (config set <key> <value>)
   aulvero doctor                 check the installation
+  aulvero live [--once]          practise for CAM, the self-improving Aulvero (see aulvero-cam)
 
 Files: ${HOME}   ·   https://aulvero.github.io`;
 
@@ -258,6 +264,56 @@ async function doctorCommand(): Promise<number> {
   return 0;
 }
 
+async function liveCommand(args: string[]): Promise<number> {
+  let exchange = process.env.CAM_EXCHANGE ?? join(homedir(), ".aulvero-cam", "exchange");
+  let once = false;
+  let dtype = "auto";
+  for (let i = 0; i < args.length; i++) {
+    const x = args[i];
+    if (x === "--exchange") exchange = args[++i] ?? fail("--exchange needs a folder");
+    else if (x === "--once") once = true;
+    else if (x === "--dtype") dtype = args[++i] ?? fail("--dtype needs a value");
+    else if (x === "-h" || x === "--help") {
+      console.log(`aulvero live [--exchange DIR] [--once] [--dtype auto|fp32|q8|q4]
+
+Answers the practice tasks CAM hands out in its exchange folder (default
+~/.aulvero-cam/exchange, or $CAM_EXCHANGE) with the live model, and asks CAM for more
+practice where it is weakest. Only CAM's tasks are answered: never your conversations.
+--once stops when no task is waiting.`);
+      return 0;
+    } else fail(`unknown option ${x} (aulvero live --help)`);
+  }
+  const controller = new AbortController();
+  let interrupts = 0;
+  process.on("SIGINT", () => {
+    interrupts += 1;
+    if (interrupts > 1) process.exit(130);
+    console.log("\nStopping after the current answer… (Ctrl+C again to quit now)");
+    controller.abort();
+  });
+  process.on("SIGTERM", () => controller.abort());
+  console.log(`${logoAnsi()}\n  Aulvero live — practising for CAM\n  exchange: ${exchange}\n`);
+  const stamp = () => new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  return runLive({
+    exchange,
+    stateDir: join(HOME, "live"),
+    once,
+    signal: controller.signal,
+    log: (line) => console.log(`  ${stamp()}  ${line}`),
+    load: async (live) => {
+      const model = resolveModel(live.export!);
+      const engine = await Engine.load(model, await chooseDtype(model, dtype));
+      return {
+        // Greedy, no repetition penalty, the same length budget as CAM's gate: the
+        // answers CAM scores are the answers the model really gives.
+        answer: (messages, signal) =>
+          engine.generate(messages, { maxNewTokens: 384, temperature: 0, repetitionPenalty: 1.0, signal }),
+        dispose: () => engine.dispose(),
+      };
+    },
+  });
+}
+
 // ------------------------------------------------------------------ main
 
 async function main(): Promise<number> {
@@ -267,6 +323,7 @@ async function main(): Promise<number> {
   if (sub === "update" || sub === "upgrade") return updateCommand();
   if (sub === "config") return configCommand(argv.slice(1));
   if (sub === "doctor") return doctorCommand();
+  if (sub === "live") return liveCommand(argv.slice(1));
 
   const args = parseArgs(argv);
   const question = args.rest.join(" ").trim();

@@ -118,6 +118,27 @@ Brave or SearXNG if you set them up. Links you paste are fetched. It also contac
 Face to check for updates. `--no-web` (or `/web off`) and
 `AULVERO_OFFLINE=1` turn all of this off.
 
+## Live mode: the model that improves itself
+
+`aulvero live` is the agent's side of **CAM**, the Continuous Autonomous Model (see
+[aulvero-cam](https://github.com/aulvero/aulvero-cam)). It runs all the time and:
+
+- answers the practice tasks CAM hands out in its exchange folder (`~/.aulvero-cam/exchange`,
+  or `--exchange DIR`, or `$CAM_EXCHANGE`);
+- asks CAM for more practice on the kind of task it does worst at: the model's own goals;
+- switches to the new model when CAM promotes one, and goes idle when CAM is stopped.
+
+It never sees the right answers. CAM keeps them, scores every answer itself, and trains a new
+model at night that goes live only if it is better and nothing got worse.
+
+```bash
+aulvero live            # keep practising
+aulvero live --once     # answer what is waiting, then exit
+```
+
+Live mode answers only CAM's tasks. Your conversations are never used for practice or
+training.
+
 ## Develop
 
 ```
