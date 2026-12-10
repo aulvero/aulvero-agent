@@ -92,13 +92,14 @@ shell_rc() {
 # Make sure `aulvero` can be found: add ~/.local/bin to PATH in the shell's startup file.
 ensure_path() {
   case ":$PATH:" in *":$BIN:"*) return 0 ;; esac
-  local rc line
+  local rc line shown="$BIN"
   rc="$(shell_rc)"
+  case "$BIN" in "$HOME"/*) shown="\$HOME${BIN#"$HOME"}" ;; esac
   if [ -z "$rc" ] || [ "${AULVERO_NO_MODIFY_PATH:-0}" = 1 ]; then
     warn "$BIN isn't in your PATH: add it to your shell's startup file."
     return 0
   fi
-  if [ "${rc##*.}" = fish ]; then line="fish_add_path $BIN"; else line="export PATH=\"$BIN:\$PATH\""; fi
+  if [ "${rc##*.}" = fish ]; then line="fish_add_path $shown"; else line="export PATH=\"$shown:\$PATH\""; fi
   if ! grep -qsF "$line" "$rc"; then
     mkdir -p "$(dirname "$rc")"
     printf '\n# Aulvero\n%s\n' "$line" >>"$rc"
@@ -108,7 +109,7 @@ ensure_path() {
 }
 
 uninstall() {
-  rm -rf "$DIR/app" "$DIR/node" "$DIR/staging" "$DIR/install.json"
+  rm -rf "$DIR/app" "$DIR/app.old" "$DIR/node" "$DIR/staging" "$DIR/install.json" "$DIR/install.log"
   rmdir "$DIR" 2>/dev/null || true
   if [ -f "$BIN/aulvero" ] && grep -qs "aulvero-installer" "$BIN/aulvero"; then rm -f "$BIN/aulvero"; fi
   say "${GREEN}✓${RESET} Aulvero is uninstalled."
