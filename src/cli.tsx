@@ -8,19 +8,25 @@
 //   aulvero update                install the newest Aulvero
 //   aulvero config [get|set]      settings
 //   aulvero doctor                check the installation
+//   aulvero live                  practise for CAM (the Continuous Autonomous Model)
 
 import { fstatSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 import { render } from "ink";
 
 import { HOME, loadSettings, paths, saveSettings, setSetting, SETTING_HELP, State, type Settings } from "./config.js";
 import { logoAnsi } from "./logo.js";
 import { cacheFolder, folderSize, installed, listRemote, newestChat, removeModel, resolveModel } from "./models.js";
+import { chooseDtype, Engine } from "./engine.js";
+import { runLive } from "./live.js";
 import { printAnswer } from "./print.js";
-import { Runtime } from "./runtime.js";
+import { route } from "./router.js";
+import { NoModelError, Runtime } from "./runtime.js";
 import { lastSession, type Session } from "./session.js";
 import { App } from "./ui/App.js";
-import { autoUpdateDisabled, latestAgent, newer, selfUpdate } from "./updates.js";
+import { agentNotice, autoUpdateDisabled, checkAgent, pendingUpdate, scriptInstall, selfUpdate, versionLabel } from "./updates.js";
 import { VERSION } from "./version.js";
 
 const HELP = `Aulvero ${VERSION}: a small AI assistant that runs on your computer and checks its answers.
@@ -49,6 +55,7 @@ Commands
   aulvero update                 install the newest Aulvero
   aulvero config                 show settings   (config set <key> <value>)
   aulvero doctor                 check the installation
+  aulvero live [--once]          practise for CAM, the self-improving Aulvero (see aulvero-cam)
 
 Files: ${HOME}   ·   https://aulvero.github.io`;
 
@@ -86,7 +93,7 @@ function parseArgs(argv: string[]): Args {
     else if (x === "--lang") a.lang = value();
     else if (x === "--dtype") a.dtype = value();
     else if (x === "-v" || x === "--version") {
-      process.stdout.write(`${VERSION}\n`);
+      process.stdout.write(`${versionLabel()}\n`);
       process.exit(0);
     } else if (x === "-h" || x === "--help") {
       process.stdout.write(`${process.stdout.isTTY ? logoAnsi() + "\n\n" : ""}${HELP}\n`);
@@ -185,14 +192,15 @@ async function modelsCommand(args: string[]): Promise<number> {
 }
 
 async function updateCommand(): Promise<number> {
-  const latest = await latestAgent(new State(), true);
-  if (!latest) fail("couldn't reach the npm registry");
-  if (!newer(latest, VERSION)) {
-    console.log(`Aulvero ${VERSION} is up to date.`);
+  const install = scriptInstall();
+  const { target, checked } = await checkAgent(new State(), true);
+  if (!checked) fail(install ? "couldn't reach GitHub" : "couldn't reach the npm registry");
+  if (!target) {
+    console.log(`Aulvero ${versionLabel(install)} is up to date.`);
     return 0;
   }
-  console.log(`Updating Aulvero ${VERSION} → ${latest}…`);
-  const r = selfUpdate(latest);
+  console.log(install ? `Updating Aulvero from GitHub (${install.ref}@${target.slice(0, 7)})…` : `Updating Aulvero ${VERSION} → ${target}…`);
+  const r = selfUpdate(target);
   console.log(r.message);
   return r.ok ? 0 : 1;
 }
@@ -229,7 +237,8 @@ async function doctorCommand(): Promise<number> {
   const ok = (s: string) => console.log(`  \x1b[32m✓\x1b[0m ${s}`);
   const bad = (s: string) => console.log(`  \x1b[31m✗\x1b[0m ${s}`);
   const warn = (s: string) => console.log(`  \x1b[33m!\x1b[0m ${s}`);
-  console.log(`Aulvero ${VERSION}`);
+  const install = scriptInstall();
+  console.log(`Aulvero ${versionLabel(install)}${install ? ` · installed from GitHub in ${install.dir}` : ""}`);
   const major = Number(process.versions.node.split(".")[0]);
   (major >= 22 ? ok : bad)(`Node.js ${process.versions.node}${major >= 22 ? "" : " (needs 22 or newer)"}`);
   ok(`Files in ${HOME}`);
@@ -249,13 +258,63 @@ async function doctorCommand(): Promise<number> {
     check("huggingface.co", "https://huggingface.co/api/models?author=Aulvero&limit=1"),
     check("Wikipedia", "https://en.wikipedia.org/w/api.php"),
     check("Wikidata", "https://www.wikidata.org/w/api.php"),
-    check("npm registry", "https://registry.npmjs.org/aulvero/latest"),
+    install ? check("GitHub", "https://api.github.com/") : check("npm registry", "https://registry.npmjs.org/aulvero/latest"),
   ]);
   settings.web ? ok("Lookups on: answers are checked") : warn("Lookups off: answers are not checked (aulvero config set web on)");
   settings.braveApiKey || settings.searxngUrl ? ok("Web search configured") : console.log("  · Web search: Wikipedia and Wikidata (add braveApiKey or searxngUrl for the whole web)");
-  const latest = await latestAgent(state, true);
-  latest && newer(latest, VERSION) ? warn(`Aulvero ${latest} is available: aulvero update`) : ok("Aulvero is up to date");
+  const notice = await agentNotice(state, true);
+  notice ? warn(`${notice.text} Run: aulvero update`) : ok("Aulvero is up to date");
   return 0;
+}
+
+async function liveCommand(args: string[]): Promise<number> {
+  let exchange = process.env.CAM_EXCHANGE ?? join(homedir(), ".aulvero-cam", "exchange");
+  let once = false;
+  let dtype = "auto";
+  for (let i = 0; i < args.length; i++) {
+    const x = args[i];
+    if (x === "--exchange") exchange = args[++i] ?? fail("--exchange needs a folder");
+    else if (x === "--once") once = true;
+    else if (x === "--dtype") dtype = args[++i] ?? fail("--dtype needs a value");
+    else if (x === "-h" || x === "--help") {
+      console.log(`aulvero live [--exchange DIR] [--once] [--dtype auto|fp32|q8|q4]
+
+Answers the practice tasks CAM hands out in its exchange folder (default
+~/.aulvero-cam/exchange, or $CAM_EXCHANGE) with the live model, and asks CAM for more
+practice where it is weakest. Only CAM's tasks are answered: never your conversations.
+--once stops when no task is waiting.`);
+      return 0;
+    } else fail(`unknown option ${x} (aulvero live --help)`);
+  }
+  const controller = new AbortController();
+  let interrupts = 0;
+  process.on("SIGINT", () => {
+    interrupts += 1;
+    if (interrupts > 1) process.exit(130);
+    console.log("\nStopping after the current answer… (Ctrl+C again to quit now)");
+    controller.abort();
+  });
+  process.on("SIGTERM", () => controller.abort());
+  console.log(`${logoAnsi()}\n  Aulvero live — practising for CAM\n  exchange: ${exchange}\n`);
+  const stamp = () => new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  return runLive({
+    exchange,
+    stateDir: join(HOME, "live"),
+    once,
+    signal: controller.signal,
+    log: (line) => console.log(`  ${stamp()}  ${line}`),
+    load: async (live) => {
+      const model = resolveModel(live.export!);
+      const engine = await Engine.load(model, await chooseDtype(model, dtype));
+      return {
+        // Greedy, no repetition penalty, the same length budget as CAM's gate: the
+        // answers CAM scores are the answers the model really gives.
+        answer: (messages, signal) =>
+          engine.generate(messages, { maxNewTokens: 384, temperature: 0, repetitionPenalty: 1.0, signal }),
+        dispose: () => engine.dispose(),
+      };
+    },
+  });
 }
 
 // ------------------------------------------------------------------ main
@@ -267,6 +326,7 @@ async function main(): Promise<number> {
   if (sub === "update" || sub === "upgrade") return updateCommand();
   if (sub === "config") return configCommand(argv.slice(1));
   if (sub === "doctor") return doctorCommand();
+  if (sub === "live") return liveCommand(argv.slice(1));
 
   const args = parseArgs(argv);
   const question = args.rest.join(" ").trim();
@@ -281,12 +341,14 @@ async function main(): Promise<number> {
       await runtime.load(modelSpec, progressLine());
     } catch (err) {
       clearLine();
-      fail((err as Error).message);
+      // Maths and the date need no model: answer those anyway.
+      const plan = route(question || stdin.trim(), { web: false, language: runtime.settings.language });
+      if (!(err instanceof NoModelError && plan.mode === "direct" && !stdin)) fail((err as Error).message);
     }
     clearLine();
     const prompt = question || (stdin.length < 600 ? stdin.trim() : "Summarise this text.");
     const code = await printAnswer(runtime, prompt, { json: args.json, stdin: question ? stdin : stdin.length >= 600 ? stdin : undefined });
-    await runtime.engine.dispose();
+    await runtime.engine?.dispose();
     return code;
   }
 
@@ -309,10 +371,10 @@ async function main(): Promise<number> {
 
   // Update when the session ends, like Claude Code.
   const state = new State();
-  const latest = state.get<string | null>("latestAgent", null);
-  if (latest && newer(latest, VERSION) && runtime.settings.autoUpdate && !autoUpdateDisabled()) {
-    process.stdout.write(`Updating Aulvero ${VERSION} → ${latest}…\n`);
-    const r = selfUpdate(latest);
+  const target = pendingUpdate(state);
+  if (target && runtime.settings.autoUpdate && !autoUpdateDisabled()) {
+    process.stdout.write(`Updating Aulvero…\n`);
+    const r = selfUpdate(target);
     process.stdout.write(`${r.message}\n`);
   }
   return 0;
