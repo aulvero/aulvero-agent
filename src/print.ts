@@ -48,7 +48,7 @@ export async function printAnswer(runtime: Runtime, question: string, options: {
         {
           answer: answer.text,
           verdict: answer.verdict,
-          model: runtime.model.name,
+          model: runtime.hasModel ? runtime.model.name : null,
           sources: answer.sources.map((s) => ({ number: s.number, title: s.title, url: s.url, kind: sourceLabel(s) })),
           unsupported: answer.unsupported,
         },

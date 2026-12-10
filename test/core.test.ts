@@ -159,3 +159,36 @@ describe("models and versions", () => {
     expect(newer("0.1.0", "0.1.0")).toBe(false);
   });
 });
+
+describe("spoken arithmetic", () => {
+  const plan = (q: string) => route(q, { web: true, language: "auto" } as any);
+  it("turns words into exact calculations", () => {
+    for (const [q, expr] of [
+      ["What is 12 times 12?", "12 * 12"],
+      ["combien font 12 fois 12 ?", "12 * 12"],
+      ["100 divided by 8", "100 / 8"],
+      ["2 to the power of 10", "2 ^ 10"],
+      ["square root of 144", "sqrt(144)"],
+      ["what is 9 squared?", "9^2"],
+      ["What is 20 percent of 50?", "20% * 50"],
+    ]) {
+      const p = plan(q);
+      expect(p.mode).toBe("direct");
+      expect(p.calculations).toEqual([expr]);
+    }
+  });
+  it("leaves ordinary sentences alone", () => {
+    for (const q of ["Who won the 2018 World Cup?", "Napoleon and 2 friends", "Is 7 times a week too much running?"]) {
+      expect(plan(q).calculations).toEqual([]);
+    }
+  });
+});
+
+describe("no model available", () => {
+  it("says plainly that no model is available yet, and what to do", async () => {
+    const { explainLoadError } = await import("../src/runtime.js");
+    const msg = explainLoadError(resolveModel("heron"), new Error("answered 404"));
+    expect(msg).toMatch(/^No model available yet: Heron-1-500M isn't on Hugging Face/);
+    expect(msg).toMatch(/\/model </);
+  });
+});

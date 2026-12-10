@@ -30,8 +30,14 @@ export function Banner(props: { model: string; dtype: string; web: boolean; cwd:
         <Text> </Text>
         <Text>
           <Text dimColor>model </Text>
-          {props.model}
-          <Text dimColor> · {props.dtype} · on this computer</Text>
+          {props.model ? (
+            <>
+              {props.model}
+              <Text dimColor> · {props.dtype} · on this computer</Text>
+            </>
+          ) : (
+            <Text color="yellow">none available yet</Text>
+          )}
         </Text>
         <Text>
           <Text dimColor>sources </Text>

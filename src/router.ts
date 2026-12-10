@@ -77,11 +77,34 @@ function resolvePronoun(question: string, subject: string): string {
   return question;
 }
 
+const NUM = String.raw`\d[\d.,]*`;
+const SPOKEN: [RegExp, string][] = [
+  [new RegExp(String.raw`(?:the )?square root of\s+(${NUM})`, "gi"), "sqrt($1)"],
+  [new RegExp(String.raw`(?:la )?racine carrée de\s+(${NUM})`, "gi"), "sqrt($1)"],
+  [new RegExp(String.raw`(${NUM})\s+(?:squared|au carré)`, "gi"), "$1^2"],
+  [new RegExp(String.raw`(${NUM})\s+(?:cubed|au cube)`, "gi"), "$1^3"],
+  [new RegExp(String.raw`(${NUM})\s*(?:percent|per cent|pour ?cent)`, "gi"), "$1%"],
+  [/\s+(?:to the power of|raised to(?: the power of)?|à la puissance|puissance)\s+(?=[\d(])/gi, " ^ "],
+  [/\s+(?:times|multiplied by|multiplié par|multipliés par|fois|x)\s+(?=[\d(])/gi, " * "],
+  [/\s+(?:divided by|over|divisé par|divisés par)\s+(?=[\d(])/gi, " / "],
+  [/\s+(?:plus|and|et)\s+(?=[\d(])/gi, " + "],
+  [/\s+(?:minus|moins)\s+(?=[\d(])/gi, " - "],
+];
+
+/** "12 times 12", "7 multiplié par 8", "square root of 144" -> 12 * 12, 7 * 8, sqrt(144).
+ * Words become operators only between numbers, so ordinary sentences are left alone. */
+export function spokenMath(text: string): string {
+  let out = text;
+  for (const [re, to] of SPOKEN) out = out.replace(re, to);
+  return out;
+}
+
 function mathExpression(text: string): string | null {
-  const stripped = text.trim().replace(LEAD_IN, "").replace(/[?!.=\s]+$/, "").trim();
+  const spoken = spokenMath(text);
+  const stripped = spoken.trim().replace(LEAD_IN, "").replace(/[?!.=\s]+$/, "").trim();
   if (stripped && looksLikeMath(stripped)) return stripped;
-  const pct = PERCENT_OF.exec(text);
-  if (pct && text.replace(pct[0], "").replace(LEAD_IN, "").replace(/[?!.=\s]/g, "").length === 0) {
+  const pct = PERCENT_OF.exec(spoken);
+  if (pct && spoken.replace(pct[0], "").replace(LEAD_IN, "").replace(/[?!.=\s]/g, "").length === 0) {
     return `${pct[1]}% * ${pct[2].trim()}`;
   }
   return null;

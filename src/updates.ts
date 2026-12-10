@@ -1,9 +1,11 @@
-// Updates, like Claude Code: Aulvero checks npm for a new version of itself and Hugging Face for
-// new models (at most once a day, in the background), says so, and updates itself when a
-// session ends (if it was installed with npm install -g and autoUpdate is on).
+// Updates, like Claude Code: Aulvero checks for a new version of itself and Hugging Face for new
+// models (at most once a day, in the background), says so, and updates itself when a session ends
+// (if autoUpdate is on). A new version of itself comes from npm (npm install -g aulvero) or, when
+// it was installed with install.sh, from GitHub: a new commit on the branch it was installed from.
 
 import { spawnSync } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 
 import { State } from "./config.js";
 import { compareVersions, installed, listRemote, newestChat, parseName, repoInfo, type Resolved } from "./models.js";
@@ -87,7 +89,96 @@ export async function modelNotices(model: Resolved, state = new State(), force =
   return notices;
 }
 
+// ------------------------------------------------------------------ installed with install.sh
+
+export interface ScriptInstall {
+  repo: string;
+  ref: string;
+  /** The commit installed ("" if GitHub couldn't say at install time). */
+  commit: string;
+  /** Where the launcher is (~/.local/bin). */
+  bin?: string;
+  /** The install folder (~/.local/share/aulvero): app/, node/, install.json. */
+  dir: string;
+}
+
+const SAFE = /^[A-Za-z0-9._/-]+$/;
+
+/** Installed with install.sh? Then <dir>/app/dist/cli.js is running and <dir>/install.json says what. */
+export function scriptInstall(script = process.argv[1] ?? ""): ScriptInstall | null {
+  try {
+    const dist = dirname(realpathSync(script));
+    const app = dirname(dist);
+    if (basename(dist) !== "dist" || basename(app) !== "app") return null;
+    const dir = dirname(app);
+    const info = JSON.parse(readFileSync(join(dir, "install.json"), "utf8"));
+    if (!SAFE.test(info.repo ?? "") || !SAFE.test(info.ref ?? "")) return null;
+    return { repo: info.repo, ref: info.ref, commit: String(info.commit ?? ""), bin: info.bin, dir };
+  } catch {
+    return null;
+  }
+}
+
+/** "0.1.0", or "0.1.0 (main@1a2b3c4)" for an install from GitHub. */
+export function versionLabel(install = scriptInstall()): string {
+  return install?.commit ? `${VERSION} (${install.ref}@${install.commit.slice(0, 7)})` : VERSION;
+}
+
+/** The newest commit on the branch Aulvero was installed from, or null when offline. Cached for a day. */
+export async function latestCommit(install: ScriptInstall, state = new State(), force = false): Promise<string | null> {
+  type Cached = { ref: string; commit: string } | null;
+  const cached = state.get<Cached>("latestCommit", null);
+  const known = cached && cached.ref === `${install.repo}@${install.ref}` ? cached.commit : null;
+  if (process.env.AULVERO_OFFLINE === "1" || (known && !due(state, "agentCheckedAt", force))) return known;
+  try {
+    const r = await fetch(`https://api.github.com/repos/${install.repo}/commits/${install.ref}`, {
+      headers: { Accept: "application/vnd.github.sha" },
+      signal: AbortSignal.timeout(4000),
+    });
+    const sha = (await r.text()).trim();
+    if (!r.ok || !/^[0-9a-f]{40}$/.test(sha)) return known;
+    state.set("latestCommit", { ref: `${install.repo}@${install.ref}`, commit: sha });
+    state.set("agentCheckedAt", new Date().toISOString());
+    return sha;
+  } catch {
+    return known;
+  }
+}
+
+/** What a self-update would install, from what the last check found: an npm version, or a commit. */
+export function pendingUpdate(state = new State()): string | null {
+  const install = scriptInstall();
+  if (install) {
+    const cached = state.get<{ ref: string; commit: string } | null>("latestCommit", null);
+    const ok = install.commit && cached?.ref === `${install.repo}@${install.ref}` && cached.commit !== install.commit;
+    return ok ? cached!.commit : null;
+  }
+  const latest = state.get<string | null>("latestAgent", null);
+  return latest && newer(latest, VERSION) ? latest : null;
+}
+
+/** Check now (or from the day's cache) for a new Aulvero. `checked` is false when offline. */
+export async function checkAgent(state = new State(), force = false): Promise<{ target: string | null; checked: boolean }> {
+  const install = scriptInstall();
+  if (install) {
+    const latest = await latestCommit(install, state, force);
+    return { target: latest && install.commit && latest !== install.commit ? latest : null, checked: Boolean(latest) };
+  }
+  const latest = await latestAgent(state, force);
+  return { target: latest && newer(latest, VERSION) ? latest : null, checked: Boolean(latest) };
+}
+
 export async function agentNotice(state = new State(), force = false): Promise<Notice | null> {
+  const install = scriptInstall();
+  if (install) {
+    const { target } = await checkAgent(state, force);
+    if (!target) return null;
+    return {
+      kind: "agent",
+      text: `A new Aulvero is on GitHub (${install.ref}@${target.slice(0, 7)}, you have ${install.commit.slice(0, 7)}).`,
+      action: "aulvero update",
+    };
+  }
   const latest = await latestAgent(state, force);
   if (!latest || !newer(latest, VERSION)) return null;
   return { kind: "agent", text: `Aulvero ${latest} is available (you have ${VERSION}).`, action: "aulvero update" };
@@ -128,8 +219,10 @@ export interface UpdateResult {
   message: string;
 }
 
-/** Install the newest version with npm (the same command a person would type). */
+/** Install the newest version: with install.sh if it was installed that way, otherwise with npm. */
 export function selfUpdate(target: string): UpdateResult {
+  const install = scriptInstall();
+  if (install) return scriptUpdate(install, target);
   if (!installedGlobally()) {
     return {
       ok: false,
@@ -158,4 +251,20 @@ export function selfUpdate(target: string): UpdateResult {
 
 export function autoUpdateDisabled(): boolean {
   return Boolean(process.env.AULVERO_DISABLE_AUTOUPDATE || process.env.CI || process.env.AULVERO_OFFLINE === "1");
+}
+
+/** Run the installer of the new commit again, into the same folders. */
+function scriptUpdate(install: ScriptInstall, target: string): UpdateResult {
+  const from = install.commit.slice(0, 7) || VERSION;
+  const to = target.slice(0, 7);
+  const command = `curl -fsSL https://raw.githubusercontent.com/${install.repo}/main/install.sh | bash -s -- --ref ${install.ref}`;
+  if (!SAFE.test(target)) return { ok: false, from, to, message: `Couldn't update automatically. Run: ${command}` };
+  const run = spawnSync("bash", ["-c", 'curl -fsSL "$0" | bash -s -- --ref "$1" --quiet', `https://raw.githubusercontent.com/${install.repo}/${target}/install.sh`, install.ref], {
+    encoding: "utf8",
+    timeout: 15 * 60 * 1000,
+    env: { ...process.env, AULVERO_REPO: install.repo, AULVERO_INSTALL_DIR: install.dir, ...(install.bin ? { AULVERO_BIN_DIR: install.bin } : {}) },
+  });
+  if (run.status === 0) return { ok: true, from, to, message: `Updated Aulvero ${from} → ${to}.` };
+  const why = (run.stderr || run.error?.message || "").trim().split("\n").slice(-1).join(" ").replace(/\x1b\[[0-9;]*m/g, "");
+  return { ok: false, from, to, message: `Couldn't update automatically${why ? ` (${why})` : ""}. Run: ${command}` };
 }
