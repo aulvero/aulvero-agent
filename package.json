@@ -1,0 +1,55 @@
+{
+  "name": "aulvero",
+  "version": "0.1.0",
+  "description": "Aulvero in your terminal: a small, private AI assistant that checks its answers against sources.",
+  "type": "module",
+  "bin": {
+    "aulvero": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
+    "dev": "tsx src/cli.tsx",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+  },
+  "keywords": [
+    "ai",
+    "assistant",
+    "agent",
+    "cli",
+    "llm",
+    "small-language-model",
+    "rag",
+    "offline",
+    "french"
+  ],
+  "homepage": "https://aulvero.github.io",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aulvero/aulvero-agent.git"
+  },
+  "bugs": "https://github.com/aulvero/aulvero-agent/issues",
+  "license": "GPL-3.0-or-later",
+  "author": "Aulvero",
+  "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
+    "ink": "^8.0.0",
+    "react": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
