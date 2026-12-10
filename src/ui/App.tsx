@@ -6,7 +6,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { Answer } from "../agent.js";
 import { COMMANDS, runCommand } from "../commands.js";
-import type { Runtime } from "../runtime.js";
+import { NeedsModelError } from "../agent.js";
+import { NoModelError, type Runtime } from "../runtime.js";
 import { appendHistory, loadHistory, newSession, saveSession, type Session } from "../session.js";
 import { sourceLabel } from "../tools/types.js";
 import { agentNotice, modelNotices } from "../updates.js";
@@ -80,14 +81,17 @@ export function App(props: Props) {
   // Start: load the model, show the banner, check for updates in the background.
   useEffect(() => {
     (async () => {
+      // Without a model Aulvero still opens: it says so, and the commands keep working.
+      let problem: Error | null = null;
       try {
         await loadModel(props.modelSpec);
       } catch (err) {
-        add({ kind: "notice", text: `✗ ${(err as Error).message}`, color: "red" });
-        setTimeout(() => quit(), 50);
-        return;
+        problem = err as Error;
       }
       add({ kind: "banner" });
+      if (problem) {
+        add({ kind: "notice", text: `${problem instanceof NoModelError ? "!" : "✗"} ${problem.message}`, color: problem instanceof NoModelError ? "yellow" : "red" });
+      }
       if (props.resume?.turns.length) {
         rt.agent.restore(props.resume.turns);
         add({ kind: "notice", text: `Continuing your conversation (${props.resume.turns.length} messages).`, color: "gray" });
@@ -95,8 +99,9 @@ export function App(props: Props) {
         add({ kind: "user", text: last.user }, { kind: "notice", text: last.assistant, color: "gray" });
       }
       setReady(true);
-      if (rt.settings.checkUpdates) {
-        Promise.all([agentNotice(rt.state), modelNotices(rt.model, rt.state)])
+      const model = rt.hasModel ? rt.model : rt.wanted;
+      if (rt.settings.checkUpdates && model) {
+        Promise.all([agentNotice(rt.state), modelNotices(model, rt.state)])
           .then(([agent, models]) => {
             if (agent) {
               add({
@@ -208,7 +213,9 @@ export function App(props: Props) {
       add({ kind: "answer", answer });
     } catch (err) {
       const e = err as Error;
-      if (controller.signal.aborted || e.name === "AbortError") {
+      if (e instanceof NeedsModelError) {
+        add({ kind: "notice", text: e.message, color: "yellow" });
+      } else if (controller.signal.aborted || e.name === "AbortError") {
         add({ kind: "notice", text: "⎿  Interrupted", color: "gray" });
       } else {
         add({ kind: "notice", text: `✗ ${e.message}`, color: "red" });
@@ -229,7 +236,7 @@ export function App(props: Props) {
             case "banner":
               return (
                 <Box key={item.id} flexDirection="column">
-                  <Banner model={rt.model.name} dtype={rt.dtype} web={rt.settings.web} cwd={process.cwd()} />
+                  <Banner model={rt.hasModel ? rt.model.name : ""} dtype={rt.dtype} web={rt.settings.web} cwd={process.cwd()} />
                   <Tips />
                 </Box>
               );
@@ -276,7 +283,13 @@ export function App(props: Props) {
             active={!busy}
             history={history}
             commands={COMMANDS}
-            placeholder={items.length <= 2 ? 'Try "Who discovered penicillin?" or "Quelle est la hauteur du mont Blanc ?"' : ""}
+            placeholder={
+              !rt.hasModel
+                ? "No model yet: /models to see what's available, /model <name> to load one"
+                : items.length <= 2
+                  ? 'Try "Who discovered penicillin?" or "Quelle est la hauteur du mont Blanc ?"'
+                  : ""
+            }
             onSubmit={(t) => void submit(t)}
             onExit={quit}
           />

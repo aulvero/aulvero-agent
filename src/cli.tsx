@@ -22,7 +22,8 @@ import { cacheFolder, folderSize, installed, listRemote, newestChat, removeModel
 import { chooseDtype, Engine } from "./engine.js";
 import { runLive } from "./live.js";
 import { printAnswer } from "./print.js";
-import { Runtime } from "./runtime.js";
+import { route } from "./router.js";
+import { NoModelError, Runtime } from "./runtime.js";
 import { lastSession, type Session } from "./session.js";
 import { App } from "./ui/App.js";
 import { autoUpdateDisabled, latestAgent, newer, selfUpdate } from "./updates.js";
@@ -338,12 +339,14 @@ async function main(): Promise<number> {
       await runtime.load(modelSpec, progressLine());
     } catch (err) {
       clearLine();
-      fail((err as Error).message);
+      // Maths and the date need no model: answer those anyway.
+      const plan = route(question || stdin.trim(), { web: false, language: runtime.settings.language });
+      if (!(err instanceof NoModelError && plan.mode === "direct" && !stdin)) fail((err as Error).message);
     }
     clearLine();
     const prompt = question || (stdin.length < 600 ? stdin.trim() : "Summarise this text.");
     const code = await printAnswer(runtime, prompt, { json: args.json, stdin: question ? stdin : stdin.length >= 600 ? stdin : undefined });
-    await runtime.engine.dispose();
+    await runtime.engine?.dispose();
     return code;
   }
 

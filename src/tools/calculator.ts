@@ -144,7 +144,7 @@ export function formatNumber(value: number): string {
 /** True when the text is just an arithmetic expression (digits and at least one operator or function). */
 export function looksLikeMath(text: string): boolean {
   const s = normalize(text);
-  if (!/\d/.test(s) || !/[-+*/%]|\*\*|\b(sqrt|log|ln|sin|cos|tan|exp|factorial|cbrt|racine)\b/.test(s)) return false;
+  if (!/\d/.test(s) || !/[-+*/%^]|\*\*|\b(sqrt|log|ln|sin|cos|tan|exp|factorial|cbrt|racine)\b/.test(s)) return false;
   if (/[a-zA-Z]/.test(s.replace(/\b(sqrt|racine|cbrt|sin|cos|tan|asin|acos|atan|log|log10|log2|ln|exp|abs|round|floor|ceil|factorial|fact|pi|e|tau)\b/g, ""))) {
     return false;
   }

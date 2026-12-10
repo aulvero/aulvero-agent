@@ -130,19 +130,29 @@ function echoesPrompt(text: string): boolean {
   return /Answer the question in|Cite the sources like|Réponds à la question en|Cite les sources comme|^\s*(?:Sources|Question)\s*:/m.test(text);
 }
 
+/** The question needs the model and none is loaded (maths and the date don't). */
+export class NeedsModelError extends Error {
+  name = "NeedsModelError";
+}
+
 export class Agent {
   private turns: Turn[] = [];
   private approved = new Set<string>();
   private toolIds = 0;
 
   constructor(
-    private engine: Engine,
+    private engineOrNull: Engine | null,
     private settings: Settings,
     private cwd = process.cwd(),
   ) {}
 
   get modelName(): string {
-    return this.engine.name;
+    return this.engineOrNull?.name ?? "";
+  }
+
+  private get engine(): Engine {
+    if (!this.engineOrNull) throw new NeedsModelError("no model");
+    return this.engineOrNull;
   }
 
   reset(): void {
@@ -215,6 +225,13 @@ export class Agent {
       const res = await this.tool(options, `Calculator(${plan.calculations[0]})`, async () => calculator.run(plan.calculations[0]));
       if (res.ok) return { ...base, text: res.facts[0].replace(/\*/g, "×"), verdict: "exact" };
       plan.mode = "chat"; // not computable after all: let the model answer
+    }
+    if (!this.engineOrNull) {
+      throw new NeedsModelError(
+        plan.lang === "fr"
+          ? "Aucun modèle n'est chargé : Aulvero ne peut répondre qu'aux calculs et à la date pour l'instant.\n  /models montre ce qui est disponible · /model <nom, dépôt ou dossier> en charge un"
+          : "No model is loaded, so Aulvero can only do maths and the date for now.\n  /models shows what is available · /model <name, repo or folder> loads one",
+      );
     }
 
     const facts: string[] = [];

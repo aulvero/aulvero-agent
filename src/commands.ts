@@ -71,7 +71,7 @@ export async function runCommand(line: string, ctx: CommandContext): Promise<Out
     case "clear":
     case "reset":
     case "new":
-      rt.agent.reset();
+      rt.agent?.reset();
       ctx.clear();
       return [];
     case "exit":
@@ -80,24 +80,30 @@ export async function runCommand(line: string, ctx: CommandContext): Promise<Out
       ctx.exit();
       return [];
     case "version":
-      return [{ text: `Aulvero ${VERSION} · model ${rt.model.name} (${rt.dtype})` }];
+      return [{ text: `Aulvero ${VERSION} · model ${rt.hasModel ? `${rt.model.name} (${rt.dtype})` : "none loaded"}` }];
     case "model": {
       if (!arg) {
         const fams = Object.entries(FAMILIES)
           .map(([f, i]) => `  ${f.padEnd(8)} ${i.size.padEnd(5)} ${i.about}`)
           .join("\n");
-        return [{ text: `Model: ${rt.model.name} (${rt.dtype})\n\nSwitch with /model <name>:\n${fams}\n  or a Hugging Face repo id, or a folder with an ONNX model` }];
+        const now = rt.hasModel ? `Model: ${rt.model.name} (${rt.dtype})` : "No model loaded yet.";
+        return [{ text: `${now}\n\n${rt.hasModel ? "Switch" : "Load one"} with /model <name>:\n${fams}\n  or a Hugging Face repo id, or a folder with an ONNX model` }];
       }
+      const hadModel = rt.hasModel;
       await ctx.switchModel(arg);
-      const s = { ...rt.settings, model: arg };
-      save(s);
+      if (!hadModel) {
+        // The default (e.g. Heron) isn't available yet: keep it, so Aulvero switches to it by
+        // itself once it is published.
+        return [{ text: `Now using ${rt.model.name} (${rt.dtype}) for this session. Your default stays ${rt.settings.model}: it loads by itself once it is available.`, color: "green" }];
+      }
+      save({ ...rt.settings, model: arg });
       return [{ text: `Now using ${rt.model.name} (${rt.dtype}). Saved as your default.`, color: "green" }];
     }
     case "models": {
       const local = Object.values(installed(rt.state));
       const lines = ["On this computer:"];
       if (!local.length) lines.push("  (none yet)");
-      for (const m of local) lines.push(`  ${m.repo}  ${m.dtype}${m.repo === rt.model.id ? "  ← in use" : ""}`);
+      for (const m of local) lines.push(`  ${m.repo}  ${m.dtype}${rt.hasModel && m.repo === rt.model.id ? "  ← in use" : ""}`);
       try {
         const remote = await listRemote();
         const newest = newestChat(remote);
@@ -158,9 +164,11 @@ export async function runCommand(line: string, ctx: CommandContext): Promise<Out
           ? { text: `${agent.text} It installs when you quit${rt.settings.autoUpdate ? "" : " (autoUpdate is off: run aulvero update)"}.`, color: "yellow" }
           : { text: `Aulvero ${VERSION} is up to date.`, color: "green" },
       );
-      const models = await modelNotices(rt.model, rt.state, true);
+      const current = rt.hasModel ? rt.model : rt.wanted;
+      if (!current) return out;
+      const models = await modelNotices(current, rt.state, true);
       for (const n of models) out.push({ text: `${n.text} → ${n.action}`, color: "yellow" });
-      if (!models.length) out.push({ text: `${rt.model.name} is up to date.`, color: "green" });
+      if (!models.length) out.push({ text: rt.hasModel ? `${rt.model.name} is up to date.` : "No model is available to download yet.", color: rt.hasModel ? "green" : "yellow" });
       return out;
     }
     default:
