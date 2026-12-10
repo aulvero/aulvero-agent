@@ -84,6 +84,16 @@ const RELATED: Record<string, string[]> = {
   ceo: ["chief", "executive", "pdg", "directeur"],
   pdg: ["directeur", "ceo", "président"],
   capital: ["capitale", "seat"],
+  wrote: ["author", "writer", "written", "novel", "auteur"],
+  written: ["author", "writer", "wrote", "novel", "auteur"],
+  écrit: ["auteur", "écrivain", "roman", "author", "wrote"],
+  painted: ["painter", "painting", "artist", "peintre", "peint"],
+  peint: ["peintre", "peinture", "artiste", "painted"],
+  die: ["died", "death", "mort", "décès"],
+  end: ["ended", "ending", "surrender", "fin"],
+  moons: ["satellites", "moon", "lunes"],
+  tallest: ["highest", "height", "elevation", "altitude"],
+  highest: ["tallest", "height", "elevation", "altitude"],
   capitale: ["capital"],
   area: ["superficie", "km2", "km²", "square"],
   superficie: ["area", "km2", "km²"],
@@ -91,8 +101,6 @@ const RELATED: Record<string, string[]> = {
   inventé: ["inventeur", "invention", "invented"],
   discovered: ["discovery", "discoverer", "découvert"],
   découvert: ["découverte", "discovered"],
-  wrote: ["author", "written", "écrit"],
-  écrit: ["auteur", "écrivain", "wrote", "author"],
   long: ["length", "longueur", "km"],
   length: ["long", "longueur", "km"],
   longueur: ["length", "long", "km"],
@@ -134,7 +142,9 @@ export function keywords(text: string, limit = 10): string {
 /** "fr" or "en" from function words and accents; ties keep the default. */
 export function detectLanguage(text: string, fallback: "en" | "fr" = "en"): "en" | "fr" {
   const tokens = words(text.toLowerCase());
-  let fr = tokens.filter((t) => FR_HINTS.has(t)).length + 0.5 * (text.toLowerCase().match(/[éèêàùçôîœ]/g)?.length ?? 0);
+  // Accents count only outside proper names ("Who wrote Les Misérables?" is English).
+  const common = text.replace(/(?<![.!?]\s|^)\b\p{Lu}[\p{L}'’-]*/gu, " ").toLowerCase();
+  const fr = tokens.filter((t) => FR_HINTS.has(t)).length + 0.5 * (common.match(/[éèêàùçôîœ]/g)?.length ?? 0);
   const en = tokens.filter((t) => EN_HINTS.has(t)).length;
   if (fr > en) return "fr";
   if (en > fr) return "en";

@@ -17,7 +17,7 @@ import {
   type Context,
 } from "./grounding.js";
 import { route, type Lang, type Plan } from "./router.js";
-import { mainName } from "./text.js";
+import { mainName, splitSentences, stems } from "./text.js";
 import * as calculator from "./tools/calculator.js";
 import * as fetchTool from "./tools/fetch.js";
 import * as files from "./tools/files.js";
@@ -58,6 +58,8 @@ export interface TurnOptions {
 interface Turn {
   user: string;
   assistant: string;
+  /** First sentence of a checked answer: what the conversation is about. */
+  answerFirstSentence: string;
   plan: Plan;
   sources: Source[];
 }
@@ -105,8 +107,28 @@ function clockAnswer(lang: Lang): string {
   return lang === "fr" ? `Nous sommes le ${today("fr")}, il est ${time}.` : `It's ${today("en")}, ${time}.`;
 }
 
-/** Below this, the best sentence of the sources probably doesn't answer the question. */
-const MIN_QUOTE_SCORE = 2.5;
+/** A quote must contain this share of the question's words... */
+const MIN_QUOTE_COVERAGE = 0.5;
+/** ...and more when the model itself found no answer in the sources. */
+const MIN_QUOTE_AFTER_ABSTAIN = 0.75;
+
+/** For an answer without [n] citations: the sources whose passages share the most with it. */
+function supporting(answer: string, context: Context, max = 3): Source[] {
+  const words = new Set(stems(answer));
+  const score = new Map<Source, number>();
+  for (const p of context.passages) {
+    const shared = new Set(p.stems.filter((s) => words.has(s))).size;
+    score.set(p.source, Math.max(score.get(p.source) ?? 0, shared));
+  }
+  const best = Math.max(0, ...score.values());
+  if (!best) return context.sources.slice(0, max);
+  return context.sources.filter((s) => (score.get(s) ?? 0) >= Math.max(2, best * 0.5)).slice(0, max);
+}
+
+/** The model repeated its instructions instead of answering. */
+function echoesPrompt(text: string): boolean {
+  return /Answer the question in|Cite the sources like|Réponds à la question en|Cite les sources comme|^\s*(?:Sources|Question)\s*:/m.test(text);
+}
 
 export class Agent {
   private turns: Turn[] = [];
@@ -135,6 +157,7 @@ export class Agent {
   restore(history: { user: string; assistant: string }[]): void {
     this.turns = history.map((h) => ({
       ...h,
+      answerFirstSentence: "",
       plan: route(h.user, { web: false, language: this.settings.language }),
       sources: [],
     }));
@@ -149,14 +172,22 @@ export class Agent {
     const plan = route(message, {
       web: this.settings.web && process.env.AULVERO_OFFLINE !== "1",
       language: this.settings.language,
-      previous: prev ? { query: prev.plan.query, grounded: prev.plan.mode === "grounded", lang: prev.plan.lang } : undefined,
+      previous: prev
+        ? {
+            query: prev.plan.query,
+            grounded: prev.plan.mode === "grounded",
+            lang: prev.plan.lang,
+            subject: mainName(prev.answerFirstSentence) || mainName(prev.plan.query),
+          }
+        : undefined,
     });
     if (options.stdin?.trim()) {
       plan.mode = "grounded";
       plan.pasted = options.stdin;
     }
     const answer = await this.run(plan, message, options);
-    this.turns.push({ user: message, assistant: answer.text, plan, sources: answer.sources });
+    const first = answer.verdict === "verified" ? (splitSentences(answer.text)[0] ?? "") : "";
+    this.turns.push({ user: message, assistant: answer.text, answerFirstSentence: first, plan, sources: answer.sources });
     if (this.turns.length > 20) this.turns.shift();
     return answer;
   }
@@ -226,11 +257,11 @@ export class Agent {
     const wikiTask = (async () => {
       const queries = [plan.query, mainName(plan.query), q];
       let res = await this.tool(options, plan.lang === "en" ? `Wikipedia("${q}")` : `Wikipedia.${plan.lang}("${q}")`, () =>
-        wikipedia.searchMany(queries, plan.lang, 3, options.signal),
+        wikipedia.searchMany(queries, plan.lang, 3, options.signal, q),
       );
       let lang: Lang = plan.lang;
       if (!res.sources.length && plan.lang !== "en") {
-        res = await this.tool(options, `Wikipedia("${q}")`, () => wikipedia.searchMany(queries, "en", 3, options.signal));
+        res = await this.tool(options, `Wikipedia("${q}")`, () => wikipedia.searchMany(queries, "en", 3, options.signal, q));
         lang = "en";
       }
       // Structured facts (Wikidata) for the two best articles.
@@ -320,18 +351,21 @@ export class Agent {
     const t = T[plan.lang];
     const ctx = Math.min(this.engine.contextLength, 4096);
     const reserve = Math.min(256, this.settings.maxNewTokens);
-    const skeleton = this.groundedMessages(plan, { text: "", sources: [], passages: [], evidence: "" }, facts, true);
+    const skeleton = this.groundedMessages(plan, { text: "", sources: [], passages: [], documents: [] }, facts, true);
     const fixed = skeleton.reduce((n, m) => n + this.engine.countTokens(m.content), 0) + 40;
     const budget = Math.max(200, ctx - reserve - fixed);
     const context = buildContext(plan.query, sources, budget, (s) => this.engine.countTokens(s));
     const cited = (text: string) => {
       const numbers = new Set([...text.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])));
       const list = context.sources.filter((s) => numbers.has(s.number ?? 0));
-      return list.length ? list : context.sources;
+      return list.length ? list : supporting(text, context);
     };
-    const quote = (unsupported: string[]): Answer => {
+    const quote = (unsupported: string[], minCoverage = MIN_QUOTE_COVERAGE): Answer => {
       const quoted = extractiveAnswer(plan.query, context);
-      if (!quoted.text || quoted.score < MIN_QUOTE_SCORE) {
+      if (process.env.AULVERO_DEBUG) {
+        console.error(`[quote cov ${quoted.coverage.toFixed(2)} typed ${quoted.typed}] ${quoted.text}`);
+      }
+      if (!quoted.text || !quoted.typed || quoted.coverage < minCoverage) {
         return { text: t.dontSay, verdict: "abstained", sources: context.sources, unsupported, streamed: false, plan };
       }
       return { text: `${t.quoted}\n${quoted.text}`, verdict: "quoted", sources: cited(quoted.text), unsupported, streamed: false, plan };
@@ -348,14 +382,22 @@ export class Agent {
         repetitionPenalty: 1.0,
         signal: options.signal,
       });
-      if (!text) return quote([]);
+      if (!text || echoesPrompt(text)) {
+        if (!stricter) continue;
+        return quote([]);
+      }
       if (abstains(text)) {
-        return { text, verdict: "abstained", sources: context.sources, unsupported: [], streamed: false, plan };
+        // The model says the sources don't answer. A clear match in the sources is quoted
+        // (word for word, so it can't be wrong); otherwise the fixed sentence, nothing invented.
+        const answer = quote([], MIN_QUOTE_AFTER_ABSTAIN);
+        return answer.verdict === "quoted" ? answer : { ...answer, text: t.dontSay };
       }
       if (copiesSource(text, context)) return quote([]);
       options.onEvent?.({ type: "status", text: "checking" });
       const verdict = verify(text, context.documents, known);
-      if (!verdict.unsupported.length && verdict.kept) {
+      // The opening sentence carries the answer: if it isn't supported, the rest can't stand alone.
+      const leadDropped = verdict.dropped.length > 0 && verdict.dropped[0] === splitSentences(text.replace(/^\s*\d+[.)]\s/gm, " "))[0];
+      if (!verdict.unsupported.length && verdict.kept && !leadDropped) {
         return { text: verdict.kept, verdict: "verified", sources: cited(verdict.kept), unsupported: [], streamed: false, plan };
       }
       unsupported = verdict.unsupported.length ? verdict.unsupported : verdict.dropped;

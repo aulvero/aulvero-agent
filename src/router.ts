@@ -32,7 +32,8 @@ export interface Plan {
 export interface RouteOptions {
   web: boolean;
   language: string; // auto, en, fr
-  previous?: { query: string; grounded: boolean; lang: Lang };
+  /** The previous turn; `subject` is what it was about ("Alexander Fleming"), for pronouns. */
+  previous?: { query: string; grounded: boolean; lang: Lang; subject?: string };
 }
 
 const URL_RE = /\bhttps?:\/\/[^\s<>"')\]]+/gi;
@@ -58,6 +59,23 @@ const QUESTION_START =
 const HOW_TO = /^(?:how (?:do|can|should|to|would)|comment (?:faire|puis-je|peut-on|on fait|je)|what should i|que dois-je|should i|dois-je)\b/i;
 const PRONOUN_FOLLOW_UP = /\b(?:he|she|it|they|him|her|his|its|their|them|il|elle|ils|elles|lui|leur|leurs|son|sa|ses)\b/i;
 const FOLLOW_UP_START = /^(?:and|what about|how about|et|et pour|et en|also|aussi)\b/i;
+
+function resolvePronoun(question: string, subject: string): string {
+  let done = false;
+  const once = (re: RegExp, by: (m: string) => string) => {
+    if (done) return;
+    const next = question.replace(re, (m) => by(m));
+    if (next !== question) {
+      question = next;
+      done = true;
+    }
+  };
+  once(/\b(?:his|her|its|their)\b(?=\s+\p{L})/iu, () => `${subject}'s`);
+  once(/\b(?:he|she|it|they|him|them)\b/i, () => subject);
+  once(/\b(?:il|elle|ils|elles|lui)\b/i, () => subject);
+  once(/\b(?:son|sa|ses|leur|leurs)\s+(\p{L}+)/iu, (m) => `${m} de ${subject}`);
+  return question;
+}
 
 function mathExpression(text: string): string | null {
   const stripped = text.trim().replace(LEAD_IN, "").replace(/[?!.=\s]+$/, "").trim();
@@ -138,8 +156,18 @@ export function route(message: string, options: RouteOptions): Plan {
     return plan;
   }
   plan.followUp = isFollowUp;
-  plan.query = isFollowUp && prev ? `${prev.query} ${question}` : question;
-  plan.searchQuery = isFollowUp && prev ? keywords(`${keywords(prev.query, 4)} ${question}`) : keywords(question);
+  if (isFollowUp && prev?.subject && PRONOUN_FOLLOW_UP.test(question)) {
+    // "When did he die?" -> "When did Alexander Fleming die?"
+    plan.query = resolvePronoun(question, prev.subject);
+    plan.searchQuery = keywords(plan.query);
+  } else if (isFollowUp && prev) {
+    const subject = prev.subject || keywords(prev.query, 4);
+    plan.query = `${question.replace(/\s*\?$/, "")} (${subject})?`;
+    plan.searchQuery = keywords(`${subject} ${question}`);
+  } else {
+    plan.query = question;
+    plan.searchQuery = keywords(question);
+  }
   if (!options.web) {
     plan.unverifiable = true;
     return plan;
@@ -150,7 +178,7 @@ export function route(message: string, options: RouteOptions): Plan {
 
 /** For tests and /debug: a one-line description of the plan. */
 export function describe(plan: Plan): string {
-  const parts = [plan.mode, plan.lang];
+  const parts: string[] = [plan.mode, plan.lang];
   if (plan.searchQuery) parts.push(`search="${plan.searchQuery}"`);
   if (plan.calculations.length) parts.push(`calc=${plan.calculations.join(" | ")}`);
   if (plan.urls.length) parts.push(`urls=${plan.urls.length}`);

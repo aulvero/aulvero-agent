@@ -113,7 +113,7 @@ export function buildContext(query: string, sources: Source[], budgetTokens: num
   let ranked = rank(query, sources);
   // Structured facts and the leads of the first documents summarise what matters: put them first.
   const pinned = [
-    ...ranked.filter((p) => p.source.kind === "wikidata" && p.score > 0),
+    ...ranked.filter((p) => p.source.kind === "wikidata" && p.score >= minScore),
     ...ranked
       .filter((p) => p.position === 0 && p.score > 0 && (p.source.kind === "wikipedia" || p.source.kind === "page"))
       .sort((a, b) => sources.indexOf(a.source) - sources.indexOf(b.source))
@@ -125,7 +125,7 @@ export function buildContext(query: string, sources: Source[], budgetTokens: num
   const perSource = new Map<Source, number>();
   let used = 0;
   for (let p of ranked) {
-    if (p.score < minScore && chosen.length) break;
+    if (p.score < minScore && chosen.length) continue;
     if ((perSource.get(p.source) ?? 0) >= (p.source.kind === "wikidata" ? 6 : MAX_PASSAGES_PER_SOURCE)) continue;
     let cost = count(p.text) + 12;
     if (used + cost > budgetTokens) {
@@ -229,6 +229,15 @@ const GENERIC = new Set(
   information appelé nommé situé`),
 );
 
+/** A name is supported when it is written in the text, or all its words are (any order). */
+function nameSupported(name: string, folded: string, words: Set<string>): boolean {
+  const n = fold(name);
+  if (folded.includes(n)) return true;
+  const parts = n.match(/[\p{L}\p{N}]+/gu) ?? [];
+  const significant = parts.filter((w) => w.length >= 3 && !/^(?:de|du|des|la|le|von|van|of|di|da|del|bin|the)$/.test(w));
+  return significant.length > 0 && significant.every((w) => words.has(w) || words.has(w.replace(/s$/, "")));
+}
+
 function prefixes(set: Iterable<string>): Set<string> {
   const out = new Set<string>();
   for (const w of set) {
@@ -276,7 +285,7 @@ export function verify(answer: string, documents: Source[], known = "", minCover
   const knownFolded = fold(known);
   const knownWords = new Set(knownFolded.match(/[\p{L}\p{N}]+/gu) ?? []);
   // windows of three sentences, per document
-  const windows: { stems: Set<string>; numbers: Set<string>; folded: string; words: Set<string> }[] = [];
+  const windows: { stems: Set<string>; numbers: Set<string>; folded: string; words: Set<string>; group: EvidenceSentence[] }[] = [];
   for (const doc of documents) {
     const sents = evidenceSentences(doc);
     for (let i = 0; i < sents.length; i++) {
@@ -286,6 +295,7 @@ export function verify(answer: string, documents: Source[], known = "", minCover
         numbers: new Set(group.flatMap((g) => [...g.numbers])),
         folded: group.map((g) => g.folded).join(" "),
         words: new Set(group.flatMap((g) => [...g.words])),
+        group,
       });
     }
   }
@@ -304,6 +314,11 @@ export function verify(answer: string, documents: Source[], known = "", minCover
       kept.push(sentence);
       continue;
     }
+    // A number must sit in a sentence about the same thing ("1944" in "In 1944 the lifts were
+    // disabled" doesn't support "the tower is 1944 metres tall").
+    const about = [...new Set(stems(bare))].filter((st) => !GENERIC.has(st) && !/^\d/.test(st));
+    const numberAbout = (w: (typeof windows)[number], n: string) =>
+      !about.length || w.group.some((g) => g.numbers.has(n) && about.some((st) => covered(st, g.stems)));
     const coverage = (w: (typeof windows)[number]) =>
       novel.length ? novel.filter((st) => covered(st, w.stems)).length / novel.length : 1;
     if (facts.length) {
@@ -312,7 +327,7 @@ export function verify(answer: string, documents: Source[], known = "", minCover
         (f) =>
           !windows.some(
             (w) =>
-              (numbers.includes(f) ? w.numbers.has(f) : nameSupported(f, w.folded, w.words)) &&
+              (numbers.includes(f) ? w.numbers.has(f) && numberAbout(w, f) : nameSupported(f, w.folded, w.words)) &&
               coverage(w) >= Math.min(minCoverage, 0.4),
           ),
       );
@@ -362,38 +377,91 @@ export function copiesSource(answer: string, context: Context): boolean {
 const YEAR = /\b(1\d{3}|20\d{2})\b/;
 const MEASURE = /\d[\d,.   ]*\s*(?:m|km|cm|mm|ft|feet|metres|meters|mètres|kg|t|tonnes|tons|%|km2|km²|mi|miles|inhabitants|habitants|people|years|ans|°C|°F)\b/i;
 
-function questionBonus(question: string, sentence: string): number {
+type QuestionType = "when" | "measure" | "who" | "where" | "why" | null;
+
+function questionType(question: string): QuestionType {
   const q = fold(question);
-  if (/\b(when|what year|quand|en quelle annee|depuis quand|date)\b/.test(q)) return YEAR.test(sentence) ? 1.5 : 0;
-  if (/\b(how (tall|high|big|long|far|heavy|large|deep|old|many|much)|height|hauteur|taille|combien|population|superficie|area|mesure)\b/.test(q)) {
-    return MEASURE.test(sentence) || /\d/.test(sentence) ? 1.5 : 0;
-  }
-  if (/\b(who|qui)\b/.test(q)) return namesIn(sentence).size ? 1 : 0;
-  if (/\b(where|ou se|ou est|situe|located)\b/.test(q)) return /\b(in|at|en|dans|à|near|located|situé|situ[ée]e?)\b/.test(sentence) ? 1 : 0;
-  return 0;
+  if (/\b(when|what year|quand|en quelle annee|depuis quand|date)\b/.test(q)) return "when";
+  if (/\b(how (tall|high|big|long|far|heavy|large|deep|old|many|much)|height|hauteur|taille|combien|population|superficie|area|mesure)\b/.test(q)) return "measure";
+  if (/\b(who|qui)\b/.test(q)) return "who";
+  if (/\b(where|ou se|ou est|situe|located)\b/.test(q)) return "where";
+  if (/\b(why|pourquoi)\b/.test(q)) return "why";
+  return null;
 }
 
-/** Quote the sentences of the sources that best answer the question, with citations.
- *  `score` says how well the best sentence matches (below ~2.5 it is probably off-topic). */
-export function extractiveAnswer(question: string, context: Context, maxSentences = 2): { text: string; score: number } {
+/** Does the sentence hold the kind of answer the question asks for? */
+function answersType(type: QuestionType, sentence: string): boolean {
+  switch (type) {
+    case "when":
+      return YEAR.test(sentence);
+    case "measure":
+      return MEASURE.test(sentence) || /\d/.test(sentence);
+    case "who":
+      return namesIn(sentence).size > 0 || / — [^:]+: \p{Lu}/u.test(sentence);
+    case "where":
+      return /\b(in|at|en|dans|à|near|located|situé|situ[ée]e?)\b/.test(sentence) || / — [^:]+: \p{Lu}/u.test(sentence);
+    case "why":
+      return /\b(because|due to|caused|causes|cause|result of|results from|since|so that|parce que|car|en raison|à cause|grâce|provoqu|explique)\b/i.test(sentence);
+    default:
+      return true;
+  }
+}
+
+// Wikidata lines that describe what a thing is, not a fact asked about.
+const GENERIC_FACT = /^(?:Instance of|Nature|Country|Pays)\s*:/i;
+const DEFINITION = /^(?:what (?:is|are|was|were) (?:an? |the )?[\p{L} ]+$|qu'?est[- ]ce que|c'?est quoi|define|definition|definis)/u;
+
+export interface Quote {
+  text: string;
+  /** Ranking score of the best sentence. */
+  score: number;
+  /** Share of the question's words the best sentence contains (0 to 1). */
+  coverage: number;
+  /** The best sentence holds the kind of answer asked for (a year for "when", a cause for "why"...). */
+  typed: boolean;
+}
+
+/** Quote the sentences of the sources that best answer the question, with citations. */
+export function extractiveAnswer(question: string, context: Context, maxSentences = 2): Quote {
   const weights = queryWeights(question);
-  const scored: [number, string, number][] = [];
+  let total = 0;
+  for (const [, w] of weights) if (w >= 1) total += w;
+  const type = questionType(question);
+  const scored: { score: number; sentence: string; number: number; coverage: number; typed: boolean }[] = [];
   for (const p of context.passages) {
     const sentences = p.source.kind === "wikidata" ? [p.text] : splitSentences(p.text);
     sentences.forEach((sentence, i) => {
       const n = sentence.split(/\s+/).length;
-      if (p.source.kind !== "wikidata" && (n < 5 || n > 80)) return;
+      if (p.source.kind !== "wikidata" && (n < 5 || n > 60)) return;
+      const found = new Set(stems(sentence));
+      let covered = 0;
+      for (const s of found) covered += Math.min(1, weights.get(s) ?? 0);
       let overlap = 0;
-      for (const s of new Set(stems(sentence))) overlap += weights.get(s) ?? 0;
+      if (p.source.kind === "wikidata") {
+        // "Lyon — Population: 519 127": the item's name is in every line, so score the fact itself;
+        // the item matching the question only breaks ties.
+        const [item, fact = ""] = sentence.split(" — ");
+        if (GENERIC_FACT.test(fact) && !DEFINITION.test(fold(question))) return;
+        for (const s of new Set(stems(fact))) overlap += weights.get(s) ?? 0;
+        if (!overlap) return;
+        for (const s of new Set(stems(item))) overlap += 0.3 * (weights.get(s) ?? 0);
+      } else {
+        for (const s of found) overlap += weights.get(s) ?? 0;
+      }
       if (!overlap) return;
-      let score = overlap + questionBonus(question, sentence) + 0.05 * p.score;
+      const typed = answersType(type, sentence);
+      let score = overlap + (typed && type ? 1.5 : 0) + 0.05 * p.score;
       if (p.position === 0 && i < 2) score += 1;
       if (p.source.number === 1) score += 0.8;
       if (p.source.kind === "wikidata") score += 0.5;
-      scored.push([score, sentence, p.source.number ?? 0]);
+      scored.push({ score, sentence, number: p.source.number ?? 0, coverage: total ? Math.min(1, covered / total) : 0, typed });
     });
   }
-  const best = scored.sort((a, b) => b[0] - a[0]).slice(0, maxSentences);
-  const text = [...new Set(best.map(([, s, n]) => `${s.replace(/\s+$/, "")}${/[.!?]$/.test(s) ? "" : "."} [${n}]`))].join(" ");
-  return { text, score: best[0]?.[0] ?? 0 };
+  if (!scored.length) return { text: "", score: 0, coverage: 0, typed: false };
+  scored.sort((a, b) => b.score - a.score);
+  const top = scored[0];
+  // A second sentence only when it is nearly as relevant as the first.
+  const best = scored.slice(0, maxSentences).filter((x) => x.score >= 0.75 * top.score);
+  const text = [...new Set(best.map((x) => `${x.sentence.replace(/\s+$/, "")}${/[.!?]$/.test(x.sentence) ? "" : "."} [${x.number}]`))].join(" ");
+  return { text, score: top.score, coverage: top.coverage, typed: top.typed };
 }

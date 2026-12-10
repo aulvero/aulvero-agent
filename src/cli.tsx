@@ -1,0 +1,327 @@
+#!/usr/bin/env node
+// aulvero: the command.
+//
+//   aulvero                       interactive session
+//   aulvero "question"            interactive session that starts with a question
+//   aulvero -p "question"         print the answer and exit (also --json, or text piped in)
+//   aulvero models [list|pull|rm] manage downloaded models
+//   aulvero update                install the newest Aulvero
+//   aulvero config [get|set]      settings
+//   aulvero doctor                check the installation
+
+import { fstatSync } from "node:fs";
+
+import { render } from "ink";
+
+import { HOME, loadSettings, paths, saveSettings, setSetting, SETTING_HELP, State, type Settings } from "./config.js";
+import { logoAnsi } from "./logo.js";
+import { cacheFolder, folderSize, installed, listRemote, newestChat, removeModel, resolveModel } from "./models.js";
+import { printAnswer } from "./print.js";
+import { Runtime } from "./runtime.js";
+import { lastSession, type Session } from "./session.js";
+import { App } from "./ui/App.js";
+import { autoUpdateDisabled, latestAgent, newer, selfUpdate } from "./updates.js";
+import { VERSION } from "./version.js";
+
+const HELP = `Aulvero ${VERSION}: a small AI assistant that runs on your computer and checks its answers.
+
+Usage
+  aulvero                        start a conversation
+  aulvero "question"             start with a question
+  aulvero -p "question"          print the answer and exit
+  cat notes.txt | aulvero -p "what are the deadlines?"
+
+Options
+  -p, --print           answer and exit (no interactive screen)
+      --json            with -p: the answer, its verdict and sources as JSON
+  -m, --model <name>    heron, kestrel, a Hugging Face repo id or a folder
+  -c, --continue        continue the last conversation in this folder
+      --no-web          don't look anything up (answers are marked as not checked)
+      --lang <auto|en|fr>
+      --dtype <auto|fp32|q8|q4>  model precision (q8: 4x smaller download)
+  -v, --version
+  -h, --help
+
+Commands
+  aulvero models                 models on this computer and on Hugging Face
+  aulvero models pull <name>     download a model
+  aulvero models rm <name>       delete a downloaded model
+  aulvero update                 install the newest Aulvero
+  aulvero config                 show settings   (config set <key> <value>)
+  aulvero doctor                 check the installation
+
+Files: ${HOME}   ·   https://aulvero.github.io`;
+
+interface Args {
+  print: boolean;
+  json: boolean;
+  model?: string;
+  continue: boolean;
+  web?: boolean;
+  lang?: string;
+  dtype?: string;
+  rest: string[];
+}
+
+function fail(message: string): never {
+  process.stderr.write(`aulvero: ${message}\n`);
+  process.exit(2);
+}
+
+function parseArgs(argv: string[]): Args {
+  const a: Args = { print: false, json: false, continue: false, rest: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const x = argv[i];
+    const value = () => argv[++i] ?? fail(`${x} needs a value`);
+    if (x === "--") {
+      a.rest.push(...argv.slice(i + 1));
+      break;
+    } else if (x === "-p" || x === "--print") a.print = true;
+    else if (x === "--json") a.json = a.print = true;
+    else if (x === "-m" || x === "--model") a.model = value();
+    else if (x.startsWith("--model=")) a.model = x.slice(8);
+    else if (x === "-c" || x === "--continue") a.continue = true;
+    else if (x === "--no-web" || x === "--offline") a.web = false;
+    else if (x === "--web") a.web = true;
+    else if (x === "--lang") a.lang = value();
+    else if (x === "--dtype") a.dtype = value();
+    else if (x === "-v" || x === "--version") {
+      process.stdout.write(`${VERSION}\n`);
+      process.exit(0);
+    } else if (x === "-h" || x === "--help") {
+      process.stdout.write(`${process.stdout.isTTY ? logoAnsi() + "\n\n" : ""}${HELP}\n`);
+      process.exit(0);
+    } else if (x.startsWith("-") && x.length > 1) fail(`unknown option ${x} (aulvero --help)`);
+    else a.rest.push(x);
+  }
+  if (a.lang && !/^(auto|en|fr)$/.test(a.lang)) fail("--lang must be auto, en or fr");
+  if (a.dtype && !/^(auto|fp32|fp16|q8|q4)$/.test(a.dtype)) fail("--dtype must be auto, fp32, fp16, q8 or q4");
+  return a;
+}
+
+/** Text piped or redirected in (cat notes.txt | aulvero ...). Other stdins (a terminal, a socket
+ *  left open by a parent program) are not waited for. */
+async function readStdin(): Promise<string> {
+  if (process.stdin.isTTY) return "";
+  try {
+    const st = fstatSync(0);
+    if (!st.isFIFO() && !st.isFile()) return "";
+  } catch {
+    return "";
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function bytes(n: number): string {
+  return n > 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.round(n / 1e6)} MB`;
+}
+
+/** Progress for commands without the interactive screen. */
+function progressLine() {
+  let last = 0;
+  return (p: { loaded: number; total: number; model: string }) => {
+    if (!process.stderr.isTTY || !p.total || Date.now() - last < 100) return;
+    last = Date.now();
+    const width = 28;
+    const full = Math.round(Math.min(1, p.loaded / p.total) * width);
+    process.stderr.write(`\r\x1b[2mDownloading ${p.model} ${"█".repeat(full)}${"░".repeat(width - full)} ${bytes(p.loaded)}/${bytes(p.total)}\x1b[0m`);
+  };
+}
+
+function clearLine() {
+  if (process.stderr.isTTY) process.stderr.write("\r\x1b[2K");
+}
+
+// ------------------------------------------------------------------ subcommands
+
+async function modelsCommand(args: string[]): Promise<number> {
+  const [sub = "list", name] = args;
+  const state = new State();
+  if (sub === "list" || sub === "ls") {
+    const local = Object.values(installed(state));
+    console.log("On this computer:");
+    if (!local.length) console.log("  (none yet: aulvero models pull heron)");
+    for (const m of local) console.log(`  ${m.repo.padEnd(32)} ${m.dtype.padEnd(5)} ${bytes(folderSize(cacheFolder(m.repo)))}`);
+    try {
+      const remote = await listRemote();
+      const newest = newestChat(remote);
+      console.log("\nOn Hugging Face (huggingface.co/Aulvero):");
+      if (!remote.length) console.log("  (none published yet)");
+      for (const m of remote.sort((a, b) => a.repo.localeCompare(b.repo))) {
+        const isNewest = [...newest.values()].some((n) => n.repo === m.repo);
+        console.log(`  ${m.repo.padEnd(32)}${m.private ? " private" : ""}${isNewest ? " latest" : ""}`);
+      }
+    } catch {
+      console.log("\nHugging Face: offline");
+    }
+    return 0;
+  }
+  if (sub === "pull" || sub === "download") {
+    if (!name) fail("which model? aulvero models pull heron");
+    const rt = new Runtime();
+    try {
+      await rt.load(name, progressLine());
+    } catch (err) {
+      clearLine();
+      fail((err as Error).message);
+    }
+    clearLine();
+    console.log(`✓ ${rt.model.name} (${rt.dtype}) is ready: ${rt.model.local ? rt.model.id : cacheFolder(rt.model.id)}`);
+    await rt.engine.dispose();
+    return 0;
+  }
+  if (sub === "rm" || sub === "remove" || sub === "delete") {
+    if (!name) fail("which model? aulvero models rm heron");
+    const model = resolveModel(name, state);
+    if (model.local) fail("that is a folder of yours: Aulvero only deletes models it downloaded");
+    const size = folderSize(cacheFolder(model.id));
+    if (removeModel(model.id, state)) console.log(`Deleted ${model.id} (${bytes(size)}).`);
+    else console.log(`${model.id} wasn't downloaded.`);
+    return 0;
+  }
+  fail(`unknown: aulvero models ${sub} (list, pull, rm)`);
+}
+
+async function updateCommand(): Promise<number> {
+  const latest = await latestAgent(new State(), true);
+  if (!latest) fail("couldn't reach the npm registry");
+  if (!newer(latest, VERSION)) {
+    console.log(`Aulvero ${VERSION} is up to date.`);
+    return 0;
+  }
+  console.log(`Updating Aulvero ${VERSION} → ${latest}…`);
+  const r = selfUpdate(latest);
+  console.log(r.message);
+  return r.ok ? 0 : 1;
+}
+
+function configCommand(args: string[]): number {
+  const [sub, key, ...value] = args;
+  let settings = loadSettings();
+  const show = (k: string, v: unknown) => (k.toLowerCase().includes("key") && v ? "••••" : JSON.stringify(v));
+  if (!sub || sub === "list") {
+    for (const [k, v] of Object.entries(settings)) console.log(`${k.padEnd(14)} ${show(k, v).padEnd(12)} ${SETTING_HELP[k as keyof Settings] ?? ""}`);
+    console.log(`\n${paths.settings}`);
+    return 0;
+  }
+  if (sub === "get") {
+    if (!key || !(key in settings)) fail(`unknown setting "${key ?? ""}"`);
+    console.log(show(key, (settings as any)[key]));
+    return 0;
+  }
+  if (sub === "set") {
+    if (!key) fail("aulvero config set <key> <value>");
+    try {
+      settings = setSetting(settings, key, value.join(" "));
+    } catch (err) {
+      fail((err as Error).message);
+    }
+    saveSettings(settings);
+    console.log(`${key} = ${show(key, (settings as any)[key])}`);
+    return 0;
+  }
+  fail(`unknown: aulvero config ${sub} (list, get, set)`);
+}
+
+async function doctorCommand(): Promise<number> {
+  const ok = (s: string) => console.log(`  \x1b[32m✓\x1b[0m ${s}`);
+  const bad = (s: string) => console.log(`  \x1b[31m✗\x1b[0m ${s}`);
+  const warn = (s: string) => console.log(`  \x1b[33m!\x1b[0m ${s}`);
+  console.log(`Aulvero ${VERSION}`);
+  const major = Number(process.versions.node.split(".")[0]);
+  (major >= 22 ? ok : bad)(`Node.js ${process.versions.node}${major >= 22 ? "" : " (needs 22 or newer)"}`);
+  ok(`Files in ${HOME}`);
+  const settings = loadSettings();
+  const state = new State();
+  const local = Object.values(installed(state));
+  local.length ? ok(`Models: ${local.map((m) => `${m.repo} (${m.dtype})`).join(", ")}`) : warn("No model downloaded yet (it downloads on first start)");
+  const check = async (name: string, url: string) => {
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(5000), method: "HEAD" });
+      r.status < 500 ? ok(`${name} reachable`) : warn(`${name}: HTTP ${r.status}`);
+    } catch {
+      warn(`${name} unreachable (offline?)`);
+    }
+  };
+  await Promise.all([
+    check("huggingface.co", "https://huggingface.co/api/models?author=Aulvero&limit=1"),
+    check("Wikipedia", "https://en.wikipedia.org/w/api.php"),
+    check("Wikidata", "https://www.wikidata.org/w/api.php"),
+    check("npm registry", "https://registry.npmjs.org/aulvero/latest"),
+  ]);
+  settings.web ? ok("Lookups on: answers are checked") : warn("Lookups off: answers are not checked (aulvero config set web on)");
+  settings.braveApiKey || settings.searxngUrl ? ok("Web search configured") : console.log("  · Web search: Wikipedia and Wikidata (add braveApiKey or searxngUrl for the whole web)");
+  const latest = await latestAgent(state, true);
+  latest && newer(latest, VERSION) ? warn(`Aulvero ${latest} is available: aulvero update`) : ok("Aulvero is up to date");
+  return 0;
+}
+
+// ------------------------------------------------------------------ main
+
+async function main(): Promise<number> {
+  const argv = process.argv.slice(2);
+  const sub = argv[0];
+  if (sub === "models") return modelsCommand(argv.slice(1));
+  if (sub === "update" || sub === "upgrade") return updateCommand();
+  if (sub === "config") return configCommand(argv.slice(1));
+  if (sub === "doctor") return doctorCommand();
+
+  const args = parseArgs(argv);
+  const question = args.rest.join(" ").trim();
+  const stdin = await readStdin();
+  const runtime = new Runtime({ web: args.web, language: args.lang, dtype: args.dtype });
+  const modelSpec = args.model ?? process.env.AULVERO_MODEL ?? runtime.settings.model;
+
+  // One-shot: -p, --json, piped input, or no terminal to draw on.
+  if (args.print || stdin || !process.stdout.isTTY || !process.stdin.isTTY) {
+    if (!question && !stdin) fail('nothing to answer: aulvero -p "your question"');
+    try {
+      await runtime.load(modelSpec, progressLine());
+    } catch (err) {
+      clearLine();
+      fail((err as Error).message);
+    }
+    clearLine();
+    const prompt = question || (stdin.length < 600 ? stdin.trim() : "Summarise this text.");
+    const code = await printAnswer(runtime, prompt, { json: args.json, stdin: question ? stdin : stdin.length >= 600 ? stdin : undefined });
+    await runtime.engine.dispose();
+    return code;
+  }
+
+  let resume: Session | null = null;
+  if (args.continue) {
+    resume = lastSession(process.cwd());
+    if (!resume) process.stderr.write("No earlier conversation in this folder: starting a new one.\n");
+  }
+
+  let ended: Session | null = null;
+  const app = render(
+    <App runtime={runtime} modelSpec={modelSpec} initialPrompt={question || undefined} resume={resume} onExit={(s) => (ended = s)} />,
+    { exitOnCtrlC: false },
+  );
+  await app.waitUntilExit();
+  await runtime.engine?.dispose();
+  if (ended && (ended as Session).turns.length) {
+    process.stdout.write(`\x1b[2mResume this conversation with: aulvero --continue\x1b[0m\n`);
+  }
+
+  // Update when the session ends, like Claude Code.
+  const state = new State();
+  const latest = state.get<string | null>("latestAgent", null);
+  if (latest && newer(latest, VERSION) && runtime.settings.autoUpdate && !autoUpdateDisabled()) {
+    process.stdout.write(`Updating Aulvero ${VERSION} → ${latest}…\n`);
+    const r = selfUpdate(latest);
+    process.stdout.write(`${r.message}\n`);
+  }
+  return 0;
+}
+
+main().then(
+  (code) => process.exit(code),
+  (err) => {
+    process.stderr.write(`aulvero: ${(err as Error)?.stack ?? err}\n`);
+    process.exit(1);
+  },
+);

@@ -21,6 +21,7 @@ async function article(lang: string, title: string, signal?: AbortSignal): Promi
   if (DISAMBIGUATION.test(String(page.extract).slice(0, 400))) return null;
   let text = String(page.extract).split(TAIL)[0];
   text = text.replace(/\n(==+) *(.+?) *\1/g, "\n\n$2.\n");   // headings become short lines
+  text = cleanup(text);
   return { title: page.title, text: text.trim(), url: page.fullurl, kind: "wikipedia" };
 }
 
@@ -46,9 +47,9 @@ export async function search(query: string, lang = "en", limit = 2, signal?: Abo
  * turn so each strategy contributes its best article. Wikipedia's search is good at
  * names ("Eiffel Tower") and natural questions ("why is the sky blue"), less at both.
  */
-export async function searchMany(queries: string[], lang = "en", limit = 3, signal?: AbortSignal): Promise<ToolResult> {
+export async function searchMany(queries: string[], lang = "en", limit = 3, signal?: AbortSignal, label?: string): Promise<ToolResult> {
   const unique = [...new Set(queries.map((q) => q.trim()).filter(Boolean))];
-  const call = `${lang === "en" ? "Wikipedia" : `Wikipedia.${lang}`}("${unique[0] ?? ""}")`;
+  const call = `${lang === "en" ? "Wikipedia" : `Wikipedia.${lang}`}("${label ?? unique[0] ?? ""}")`;
   try {
     const lists = await Promise.all(
       unique.map((q) =>
@@ -69,4 +70,15 @@ export async function searchMany(queries: string[], lang = "en", limit = 3, sign
   } catch (err) {
     return failed("wikipedia", call, err instanceof ToolError ? `Wikipedia ${err.message}` : "Wikipedia failed");
   }
+}
+
+/** Pronunciations and the empty brackets the plain-text extracts leave behind. */
+export function cleanup(text: string): string {
+  return text
+    .replace(/\[[^\]\n]*[ʁəɪʊæɔɛŋθðʃʒˈˌːɑɒʌɜɐ][^\]\n]*\]/g, "") // IPA
+    .replace(/\(\s*(?:[;,]\s*)*(?:[\p{Lu}][\p{L}]+(?: [\p{L}]+)?:\s*)?(?:[;,]\s*)*\)/gu, "") // "(, French: )"
+    .replace(/\(\s*[;,]\s*/g, "(")
+    .replace(/\s*[;,]\s*\)/g, ")")
+    .replace(/[ \t]+([,.;:])/g, "$1")
+    .replace(/[ \t]{2,}/g, " ");
 }
