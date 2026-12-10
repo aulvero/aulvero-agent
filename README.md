@@ -7,9 +7,15 @@
 <p align="center">A small AI assistant that runs on your computer and checks its answers against sources.</p>
 
 ```
-npm install -g aulvero
+curl -fsSL https://raw.githubusercontent.com/aulvero/aulvero-agent/main/install.sh | bash
 aulvero
 ```
+
+The installer puts Aulvero in `~/.local/share/aulvero` and the `aulvero` command in `~/.local/bin`
+(macOS and Linux, no sudo). It uses your Node.js if it is version 22 or newer, and otherwise
+downloads a private copy for Aulvero alone. Run it again to update, or remove Aulvero with
+`curl -fsSL https://raw.githubusercontent.com/aulvero/aulvero-agent/main/install.sh | bash -s -- --uninstall`.
+With Node.js 22+, `npm install -g aulvero` works too.
 
 Aulvero runs the open [Aulvero models](https://aulvero.github.io/models/aulvero-1/) (Heron, Kestrel)
 on your own computer: your conversations never leave it. The model downloads from Hugging Face the
@@ -88,9 +94,10 @@ answers.
 
 ### Updates
 
-Aulvero checks once a day for a new version of itself (on npm) and of the models (on Hugging Face).
-When a new model is released, you're told and can switch with `/model`. When a new Aulvero is
-released, it installs itself when you quit (if you installed it with `npm install -g`). Turn this
+Aulvero checks once a day for a new version of itself (on GitHub if you used the installer, on npm
+if you used `npm install -g`) and of the models (on Hugging Face). When a new model is released,
+you're told and can switch with `/model`. When a new Aulvero is released, it installs itself when
+you quit. Turn this
 off with `aulvero config set autoUpdate off`, or update by hand with `aulvero update`.
 
 ### Settings

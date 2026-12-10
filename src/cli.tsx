@@ -26,7 +26,7 @@ import { route } from "./router.js";
 import { NoModelError, Runtime } from "./runtime.js";
 import { lastSession, type Session } from "./session.js";
 import { App } from "./ui/App.js";
-import { autoUpdateDisabled, latestAgent, newer, selfUpdate } from "./updates.js";
+import { agentNotice, autoUpdateDisabled, checkAgent, pendingUpdate, scriptInstall, selfUpdate, versionLabel } from "./updates.js";
 import { VERSION } from "./version.js";
 
 const HELP = `Aulvero ${VERSION}: a small AI assistant that runs on your computer and checks its answers.
@@ -93,7 +93,7 @@ function parseArgs(argv: string[]): Args {
     else if (x === "--lang") a.lang = value();
     else if (x === "--dtype") a.dtype = value();
     else if (x === "-v" || x === "--version") {
-      process.stdout.write(`${VERSION}\n`);
+      process.stdout.write(`${versionLabel()}\n`);
       process.exit(0);
     } else if (x === "-h" || x === "--help") {
       process.stdout.write(`${process.stdout.isTTY ? logoAnsi() + "\n\n" : ""}${HELP}\n`);
@@ -192,14 +192,15 @@ async function modelsCommand(args: string[]): Promise<number> {
 }
 
 async function updateCommand(): Promise<number> {
-  const latest = await latestAgent(new State(), true);
-  if (!latest) fail("couldn't reach the npm registry");
-  if (!newer(latest, VERSION)) {
-    console.log(`Aulvero ${VERSION} is up to date.`);
+  const install = scriptInstall();
+  const { target, checked } = await checkAgent(new State(), true);
+  if (!checked) fail(install ? "couldn't reach GitHub" : "couldn't reach the npm registry");
+  if (!target) {
+    console.log(`Aulvero ${versionLabel(install)} is up to date.`);
     return 0;
   }
-  console.log(`Updating Aulvero ${VERSION} → ${latest}…`);
-  const r = selfUpdate(latest);
+  console.log(install ? `Updating Aulvero from GitHub (${install.ref}@${target.slice(0, 7)})…` : `Updating Aulvero ${VERSION} → ${target}…`);
+  const r = selfUpdate(target);
   console.log(r.message);
   return r.ok ? 0 : 1;
 }
@@ -236,7 +237,8 @@ async function doctorCommand(): Promise<number> {
   const ok = (s: string) => console.log(`  \x1b[32m✓\x1b[0m ${s}`);
   const bad = (s: string) => console.log(`  \x1b[31m✗\x1b[0m ${s}`);
   const warn = (s: string) => console.log(`  \x1b[33m!\x1b[0m ${s}`);
-  console.log(`Aulvero ${VERSION}`);
+  const install = scriptInstall();
+  console.log(`Aulvero ${versionLabel(install)}${install ? ` · installed from GitHub in ${install.dir}` : ""}`);
   const major = Number(process.versions.node.split(".")[0]);
   (major >= 22 ? ok : bad)(`Node.js ${process.versions.node}${major >= 22 ? "" : " (needs 22 or newer)"}`);
   ok(`Files in ${HOME}`);
@@ -256,12 +258,12 @@ async function doctorCommand(): Promise<number> {
     check("huggingface.co", "https://huggingface.co/api/models?author=Aulvero&limit=1"),
     check("Wikipedia", "https://en.wikipedia.org/w/api.php"),
     check("Wikidata", "https://www.wikidata.org/w/api.php"),
-    check("npm registry", "https://registry.npmjs.org/aulvero/latest"),
+    install ? check("GitHub", "https://api.github.com/") : check("npm registry", "https://registry.npmjs.org/aulvero/latest"),
   ]);
   settings.web ? ok("Lookups on: answers are checked") : warn("Lookups off: answers are not checked (aulvero config set web on)");
   settings.braveApiKey || settings.searxngUrl ? ok("Web search configured") : console.log("  · Web search: Wikipedia and Wikidata (add braveApiKey or searxngUrl for the whole web)");
-  const latest = await latestAgent(state, true);
-  latest && newer(latest, VERSION) ? warn(`Aulvero ${latest} is available: aulvero update`) : ok("Aulvero is up to date");
+  const notice = await agentNotice(state, true);
+  notice ? warn(`${notice.text} Run: aulvero update`) : ok("Aulvero is up to date");
   return 0;
 }
 
@@ -369,10 +371,10 @@ async function main(): Promise<number> {
 
   // Update when the session ends, like Claude Code.
   const state = new State();
-  const latest = state.get<string | null>("latestAgent", null);
-  if (latest && newer(latest, VERSION) && runtime.settings.autoUpdate && !autoUpdateDisabled()) {
-    process.stdout.write(`Updating Aulvero ${VERSION} → ${latest}…\n`);
-    const r = selfUpdate(latest);
+  const target = pendingUpdate(state);
+  if (target && runtime.settings.autoUpdate && !autoUpdateDisabled()) {
+    process.stdout.write(`Updating Aulvero…\n`);
+    const r = selfUpdate(target);
     process.stdout.write(`${r.message}\n`);
   }
   return 0;

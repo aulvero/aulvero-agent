@@ -3,9 +3,8 @@
 import { saveSettings, setSetting, SETTING_HELP, type Settings } from "./config.js";
 import { FAMILIES, installed, listRemote, newestChat, parseName } from "./models.js";
 import type { Command } from "./ui/Input.js";
-import { agentNotice, modelNotices } from "./updates.js";
+import { agentNotice, modelNotices, versionLabel } from "./updates.js";
 import type { Runtime } from "./runtime.js";
-import { VERSION } from "./version.js";
 
 export const COMMANDS: Command[] = [
   { name: "help", help: "Show commands and tips" },
@@ -80,7 +79,7 @@ export async function runCommand(line: string, ctx: CommandContext): Promise<Out
       ctx.exit();
       return [];
     case "version":
-      return [{ text: `Aulvero ${VERSION} · model ${rt.hasModel ? `${rt.model.name} (${rt.dtype})` : "none loaded"}` }];
+      return [{ text: `Aulvero ${versionLabel()} · model ${rt.hasModel ? `${rt.model.name} (${rt.dtype})` : "none loaded"}` }];
     case "model": {
       if (!arg) {
         const fams = Object.entries(FAMILIES)
@@ -162,7 +161,7 @@ export async function runCommand(line: string, ctx: CommandContext): Promise<Out
       out.push(
         agent
           ? { text: `${agent.text} It installs when you quit${rt.settings.autoUpdate ? "" : " (autoUpdate is off: run aulvero update)"}.`, color: "yellow" }
-          : { text: `Aulvero ${VERSION} is up to date.`, color: "green" },
+          : { text: `Aulvero ${versionLabel()} is up to date.`, color: "green" },
       );
       const current = rt.hasModel ? rt.model : rt.wanted;
       if (!current) return out;
