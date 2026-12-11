@@ -73,7 +73,8 @@ jobs:
       - name: Build the package
         run: |
           v="${{ steps.version.outputs.version }}"
-          npm version "$v" --no-git-tag-version
+          # The first release of a line (no tag yet) equals package.json's version already.
+          npm version "$v" --no-git-tag-version --allow-same-version
           npm shrinkwrap
           npm run build
           npm pack
