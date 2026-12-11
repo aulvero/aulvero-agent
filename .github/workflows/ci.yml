@@ -1,16 +1,35 @@
+# Tests every push and pull request. When main is green, publishes a release:
+#   - a GitHub release vX.Y.Z with aulvero-X.Y.Z.tgz and its SHA-256 (what install.sh installs);
+#   - the same package on npm, if the NPM_TOKEN secret is set.
+# Installed copies of Aulvero see the new release the next time they start.
+# The version comes from scripts/next-version.mjs: bump package.json to start a new x.y line.
 name: CI
+
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
+    name: test (${{ matrix.os }}, node ${{ matrix.node }})
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        node: [22, 24]
+        include:
+          - { os: ubuntu-latest, node: 22 }
+          - { os: ubuntu-latest, node: 24 }
+          - { os: windows-latest, node: 22 }
+          # One macOS job: GitHub's macOS runners are scarce, and two of them queued at once
+          # were cancelled unstarted (Dec 10).
+          - { os: macos-latest, node: 24 }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -22,3 +41,62 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: node dist/cli.js --version
+
+  release:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          registry-url: https://registry.npmjs.org
+      - run: npm ci
+
+      - name: Version
+        id: version
+        run: echo "version=$(node scripts/next-version.mjs)" >> "$GITHUB_OUTPUT"
+
+      - name: Build the package
+        run: |
+          v="${{ steps.version.outputs.version }}"
+          npm version "$v" --no-git-tag-version
+          npm shrinkwrap
+          npm run build
+          npm pack
+          sha256sum "aulvero-$v.tgz" > "aulvero-$v.tgz.sha256"
+
+      - name: Smoke test (install it the way install.sh does)
+        run: |
+          v="${{ steps.version.outputs.version }}"
+          dir="$(mktemp -d)"
+          tar -xzf "aulvero-$v.tgz" -C "$dir" --strip-components 1
+          (cd "$dir" && npm ci --omit=dev --no-fund --no-audit --loglevel=error)
+          node "$dir/dist/cli.js" --version | grep -F "$v"
+
+      - name: Publish to npm
+        if: env.NPM_TOKEN != ''
+        run: npm publish "aulvero-${{ steps.version.outputs.version }}.tgz" --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: GitHub release
+        run: |
+          v="${{ steps.version.outputs.version }}"
+          gh release create "v$v" "aulvero-$v.tgz" "aulvero-$v.tgz.sha256" \
+            --target "$GITHUB_SHA" --title "Aulvero $v" --generate-notes --latest
+        env:
+          GH_TOKEN: ${{ github.token }}

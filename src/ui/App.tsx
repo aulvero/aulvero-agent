@@ -11,7 +11,7 @@ import { NoModelError, type Runtime } from "../runtime.js";
 import { appendHistory, loadHistory, newSession, saveSession, type Session } from "../session.js";
 import { sourceLabel } from "../tools/types.js";
 import { agentNotice, modelNotices } from "../updates.js";
-import { AnswerView, Banner, Notice, ProgressBar, Spinner, StreamingText, Tips, ToolLine, UserLine } from "./components.js";
+import { AnswerView, Banner, Notice, ProgressBar, Spinner, StreamingText, ToolLine, UserLine } from "./components.js";
 import { Input } from "./Input.js";
 
 type Item =
@@ -106,11 +106,11 @@ export function App(props: Props) {
             if (agent) {
               add({
                 kind: "notice",
-                text: `✦ ${agent.text} ${rt.settings.autoUpdate ? "It will install when you quit." : `Run ${agent.action}.`}`,
+                text: `✦ ${agent.text} ${rt.settings.autoUpdate ? "It installs when you quit." : `Run ${agent.action}.`}`,
                 color: "yellow",
               });
             }
-            for (const n of models) add({ kind: "notice", text: `✦ ${n.text} Type ${n.action}`, color: "yellow" });
+            for (const n of models) add({ kind: "notice", text: `✦ ${n.text} Run ${n.action}`, color: "yellow" });
           })
           .catch(() => undefined);
       }
@@ -235,10 +235,7 @@ export function App(props: Props) {
           switch (item.kind) {
             case "banner":
               return (
-                <Box key={item.id} flexDirection="column">
-                  <Banner model={rt.hasModel ? rt.model.name : ""} dtype={rt.dtype} web={rt.settings.web} cwd={process.cwd()} />
-                  <Tips />
-                </Box>
+                <Banner key={item.id} model={rt.hasModel ? rt.model.name : ""} dtype={rt.dtype} web={rt.settings.web} cwd={process.cwd()} />
               );
             case "user":
               return <UserLine key={item.id} text={item.text} />;
@@ -285,7 +282,7 @@ export function App(props: Props) {
             commands={COMMANDS}
             placeholder={
               !rt.hasModel
-                ? "No model yet: /models to see what's available, /model <name> to load one"
+                ? "/model <name> to load a model"
                 : items.length <= 2
                   ? 'Try "Who discovered penicillin?" or "Quelle est la hauteur du mont Blanc ?"'
                   : ""
