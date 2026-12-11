@@ -188,7 +188,7 @@ describe("no model available", () => {
   it("says plainly that no model is available yet, and what to do", async () => {
     const { explainLoadError } = await import("../src/runtime.js");
     const msg = explainLoadError(resolveModel("heron"), new Error("answered 404"));
-    expect(msg).toMatch(/^No model available yet: Heron-1-500M isn't on Hugging Face/);
-    expect(msg).toMatch(/\/model </);
+    expect(msg).toMatch(/^Heron-1-500M isn't published yet/);
+    expect(msg).toMatch(/\/model \S+\/\S+/);
   });
 });

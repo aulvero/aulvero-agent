@@ -13,8 +13,11 @@ aulvero
 
 The installer puts Aulvero in `~/.local/share/aulvero` and the `aulvero` command in `~/.local/bin`
 (macOS and Linux, no sudo). It uses your Node.js if it is version 22 or newer, and otherwise
-downloads a private copy for Aulvero alone. Run it again to update, or remove Aulvero with
-`curl -fsSL https://raw.githubusercontent.com/aulvero/aulvero-agent/main/install.sh | bash -s -- --uninstall`.
+downloads a private copy for Aulvero alone. It installs the latest release: CI publishes one each
+time `main` passes its tests, and Aulvero checks for a new release (and new models) every time it
+starts, then updates itself when you quit. Options, after `| bash -s --`: `--version 0.1.3` to
+install (or go back to) a given release, `--ref main` to build from the source code, `--uninstall`
+to remove Aulvero.
 With Node.js 22+, `npm install -g aulvero` works too.
 
 Aulvero runs the open [Aulvero models](https://aulvero.github.io/models/aulvero-1/) (Heron, Kestrel)

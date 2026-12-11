@@ -90,11 +90,8 @@ export function explainLoadError(model: Resolved, err: Error): string {
     const family = model.family && FAMILIES[model.family] ? ` (${model.family})` : "";
     if (family && model.id.startsWith("Aulvero/")) {
       return (
-        `No model available yet: ${model.name} isn't on Hugging Face${process.env.HF_TOKEN ? " for your account" : ""}.\n` +
-        `  · It downloads by itself the first time you start Aulvero after it is published.\n` +
-        `  · Meanwhile, use another model: /model <Hugging Face repo or folder> (or aulvero --model …),\n` +
-        `    for example HuggingFaceTB/SmolLM2-360M-Instruct\n` +
-        `  · Access to a private model? Log in: set HF_TOKEN, or run  hf auth login`
+        `${model.name} isn't published yet${process.env.HF_TOKEN ? " (or not shared with your account)" : ""}. It downloads automatically once it is.\n` +
+        `  Try Aulvero now with another model: /model HuggingFaceTB/SmolLM2-360M-Instruct`
       );
     }
     return (

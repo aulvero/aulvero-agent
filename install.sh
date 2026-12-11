@@ -4,18 +4,20 @@
 #   curl -fsSL https://raw.githubusercontent.com/aulvero/aulvero-agent/main/install.sh | bash
 #
 # Options (after `bash -s --`):
-#   --ref <branch|tag|commit>   install another version of the code (default: main)
+#   --version <x.y.z>           install that release instead of the latest one
+#   --ref <branch|tag|commit>   build from the source code instead (for development)
 #   --uninstall                 remove Aulvero (keeps your settings and models in ~/.aulvero)
 #
-# What it does: downloads the code from GitHub into ~/.local/share/aulvero, builds it, and puts an
-# `aulvero` command in ~/.local/bin. It needs Node.js 22 or newer: if yours is missing or older, it
+# What it does: downloads the latest release from GitHub (built and tested by CI, checked against
+# its SHA-256) into ~/.local/share/aulvero, and puts an `aulvero` command in ~/.local/bin. It needs Node.js 22 or newer: if yours is missing or older, it
 # downloads a private copy of Node (checked against nodejs.org's checksums) that only Aulvero uses.
 # Nothing is installed system-wide and nothing needs sudo. Run it again to update.
 
 set -euo pipefail
 
 REPO="${AULVERO_REPO:-aulvero/aulvero-agent}"
-REF="${AULVERO_REF:-main}"
+REF="${AULVERO_REF:-}"
+WANT_VERSION=""
 DIR="${AULVERO_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/aulvero}"
 BIN="${AULVERO_BIN_DIR:-$HOME/.local/bin}"
 NODE_LINE="latest-v24.x"
@@ -116,42 +118,16 @@ uninstall() {
   say "  Your settings, conversations and downloaded models are still in ~/.aulvero: delete that folder to remove them too."
 }
 
-main() {
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --ref) REF="${2:?--ref needs a branch, tag or commit}"; shift 2 ;;
-      --ref=*) REF="${1#--ref=}"; shift ;;
-      --uninstall) uninstall; return 0 ;;
-      --quiet) QUIET=1; shift ;;
-      -h | --help)
-        say "Install Aulvero: curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | bash"
-        say "  --ref <branch|tag|commit>   install another version of the code (default: main)"
-        say "  --uninstall                 remove Aulvero (keeps ~/.aulvero: settings, conversations, models)"
-        return 0 ;;
-      *) die "unknown option: $1 (try --help)" ;;
-    esac
-  done
-  case "$REF" in *[!A-Za-z0-9._/-]*) die "not a valid ref: $REF" ;; esac
-
-  command -v curl >/dev/null 2>&1 || die "curl is needed"
-  command -v tar >/dev/null 2>&1 || die "tar is needed"
-  mkdir -p "$DIR" "$BIN"
-
-  say "${BOLD}Installing Aulvero${RESET} ${DIM}($REPO@$REF)${RESET}"
-  ensure_node
-
+# Build from the source code of a branch, tag or commit (for development).
+fetch_source() {
+  say "${BOLD}Installing Aulvero${RESET} ${DIM}(source: $REPO@$REF)${RESET}"
   # Which commit is that? (Download exactly that one, and remember it to notice updates.)
-  local commit
   commit="$(curl -fsSL -H "Accept: application/vnd.github.sha" "https://api.github.com/repos/$REPO/commits/$REF" 2>/dev/null || true)"
   case "$commit" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;; *) commit="" ;; esac
   if [ -z "$commit" ]; then
     curl -fsSI "https://codeload.github.com/$REPO/tar.gz/$REF" >/dev/null 2>&1 || die "$REPO has no branch, tag or commit named $REF"
   fi
 
-  local staging="$DIR/staging"
-  rm -rf "$staging"
-  mkdir -p "$staging"
-  trap 'rm -rf "$DIR/staging"' EXIT
   step "downloading the code${commit:+ (${commit:0:7})}"
   curl -fsSL "https://codeload.github.com/$REPO/tar.gz/${commit:-$REF}" | tar -xz -C "$staging" --strip-components 1 ||
     die "couldn't download $REPO@$REF"
@@ -162,8 +138,73 @@ main() {
   step "building"
   (cd "$staging" && npm run build </dev/null >>"$DIR/install.log" 2>&1 && npm prune --omit=dev --no-fund --no-audit --loglevel=error </dev/null >>"$DIR/install.log" 2>&1) ||
     die "the build failed: see $DIR/install.log"
+}
 
-  local version
+# The release asset: built and tested by CI, with its SHA-256 next to it. No build step.
+fetch_release() {
+  local tag
+  if [ -n "$WANT_VERSION" ]; then
+    tag="v$WANT_VERSION"
+  else
+    tag="$(curl -fsSI -o /dev/null -w '%{redirect_url}' "https://github.com/$REPO/releases/latest" 2>/dev/null || true)"
+    tag="${tag##*/releases/tag/}"
+    case "$tag" in v[0-9]*) ;; *) die "no release of $REPO yet (to build from the code instead: --ref main)" ;; esac
+  fi
+  case "$tag" in *[!A-Za-z0-9.-]*) die "unexpected release name: $tag" ;; esac
+  say "${BOLD}Installing Aulvero ${tag#v}${RESET} ${DIM}($REPO)${RESET}"
+  local base="https://github.com/$REPO/releases/download/$tag" file="aulvero-${tag#v}.tgz" want
+  step "downloading the release"
+  curl -fsSL "$base/$file" -o "$staging/$file" || die "couldn't download $file from release $tag"
+  want="$(curl -fsSL "$base/$file.sha256" | cut -d' ' -f1)" || die "couldn't download the checksum of $file"
+  [ "$(sha256 "$staging/$file")" = "$want" ] || die "$file doesn't match its checksum: not installed"
+  tar -xzf "$staging/$file" -C "$staging" --strip-components 1
+  rm -f "$staging/$file"
+  step "installing dependencies (a minute or two the first time)"
+  (cd "$staging" && npm ci --omit=dev --no-fund --no-audit --loglevel=error </dev/null >"$DIR/install.log" 2>&1) ||
+    die "npm ci failed: see $DIR/install.log"
+  REF="$tag"
+}
+
+main() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --ref) REF="${2:?--ref needs a branch, tag or commit}"; shift 2 ;;
+      --ref=*) REF="${1#--ref=}"; shift ;;
+      --version) WANT_VERSION="${2:?--version needs a version, like 0.1.3}"; shift 2 ;;
+      --version=*) WANT_VERSION="${1#--version=}"; shift ;;
+      --uninstall) uninstall; return 0 ;;
+      --quiet) QUIET=1; shift ;;
+      -h | --help)
+        say "Install Aulvero: curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | bash"
+        say "  --version <x.y.z>           install that release instead of the latest one"
+        say "  --ref <branch|tag|commit>   build from the source code instead (for development)"
+        say "  --uninstall                 remove Aulvero (keeps ~/.aulvero: settings, conversations, models)"
+        return 0 ;;
+      *) die "unknown option: $1 (try --help)" ;;
+    esac
+  done
+  case "$REF" in *[!A-Za-z0-9._/-]*) die "not a valid ref: $REF" ;; esac
+  WANT_VERSION="${WANT_VERSION#v}"
+  case "$WANT_VERSION" in *[!A-Za-z0-9.-]*) die "not a valid version: $WANT_VERSION" ;; esac
+  [ -n "$REF" ] && [ -n "$WANT_VERSION" ] && die "use --version or --ref, not both"
+
+  command -v curl >/dev/null 2>&1 || die "curl is needed"
+  command -v tar >/dev/null 2>&1 || die "tar is needed"
+  mkdir -p "$DIR" "$BIN"
+
+  ensure_node
+
+  local staging="$DIR/staging" commit="" channel version
+  rm -rf "$staging"
+  mkdir -p "$staging"
+  trap 'rm -rf "$DIR/staging"' EXIT
+  if [ -n "$REF" ]; then
+    channel=source
+    fetch_source
+  else
+    channel=release
+    fetch_release
+  fi
   version="$(cd "$staging" && "$NODE" -p 'require("./package.json").version')"
 
   # Swap the new copy in.
@@ -176,6 +217,7 @@ main() {
   cat >"$DIR/install.json" <<EOF
 {
   "repo": "$REPO",
+  "channel": "$channel",
   "ref": "$REF",
   "commit": "$commit",
   "version": "$version",
@@ -201,7 +243,11 @@ EOF
   [ -n "$other" ] && warn "another aulvero is at $other: remove it (npm uninstall -g aulvero) so this one is used"
 
   say ""
-  say "${GREEN}✓${RESET} ${BOLD}Aulvero $version${RESET} is installed ${DIM}(${commit:0:7}${commit:+, }$REF)${RESET}"
+  if [ "$channel" = release ]; then
+    say "${GREEN}✓${RESET} ${BOLD}Aulvero $version${RESET} is installed"
+  else
+    say "${GREEN}✓${RESET} ${BOLD}Aulvero $version${RESET} is installed ${DIM}(source: ${commit:0:7}${commit:+, }$REF)${RESET}"
+  fi
   if [ "$NEW_SHELL" = 1 ]; then
     say "  Open a new terminal (or run: source $(shell_rc)), then type: ${BOLD}aulvero${RESET}"
   else

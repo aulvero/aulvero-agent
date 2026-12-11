@@ -199,7 +199,7 @@ async function updateCommand(): Promise<number> {
     console.log(`Aulvero ${versionLabel(install)} is up to date.`);
     return 0;
   }
-  console.log(install ? `Updating Aulvero from GitHub (${install.ref}@${target.slice(0, 7)})…` : `Updating Aulvero ${VERSION} → ${target}…`);
+  console.log(install?.channel === "source" ? `Updating Aulvero from GitHub (${install.ref}@${target.slice(0, 7)})…` : `Updating Aulvero ${VERSION} → ${target}…`);
   const r = selfUpdate(target);
   console.log(r.message);
   return r.ok ? 0 : 1;
@@ -238,7 +238,8 @@ async function doctorCommand(): Promise<number> {
   const bad = (s: string) => console.log(`  \x1b[31m✗\x1b[0m ${s}`);
   const warn = (s: string) => console.log(`  \x1b[33m!\x1b[0m ${s}`);
   const install = scriptInstall();
-  console.log(`Aulvero ${versionLabel(install)}${install ? ` · installed from GitHub in ${install.dir}` : ""}`);
+  const from = install?.channel === "release" ? "a GitHub release" : `the source (${install?.ref})`;
+  console.log(`Aulvero ${versionLabel(install)}${install ? ` · installed from ${from} in ${install.dir}` : ""}`);
   const major = Number(process.versions.node.split(".")[0]);
   (major >= 22 ? ok : bad)(`Node.js ${process.versions.node}${major >= 22 ? "" : " (needs 22 or newer)"}`);
   ok(`Files in ${HOME}`);

@@ -25,37 +25,21 @@ export function Banner(props: { model: string; dtype: string; web: boolean; cwd:
           </Text>
           <Text dimColor> v{VERSION}</Text>
         </Text>
-        <Text dimColor>A small assistant that runs on your computer</Text>
-        <Text dimColor>and checks its answers against sources.</Text>
-        <Text> </Text>
         <Text>
-          <Text dimColor>model </Text>
           {props.model ? (
             <>
               {props.model}
               <Text dimColor> · {props.dtype} · on this computer</Text>
             </>
           ) : (
-            <Text color="yellow">none available yet</Text>
+            <Text color="yellow">No model loaded</Text>
           )}
         </Text>
-        <Text>
-          <Text dimColor>sources </Text>
-          {props.web ? "Wikipedia, Wikidata" : <Text color="yellow">off (answers are not checked)</Text>}
+        <Text dimColor>
+          {props.web ? "Answers checked against Wikipedia and Wikidata" : <Text color="yellow">Sources off: answers are not checked</Text>}
         </Text>
         <Text dimColor>{cwd}</Text>
       </Box>
-    </Box>
-  );
-}
-
-export function Tips() {
-  return (
-    <Box flexDirection="column" marginBottom={1}>
-      <Text dimColor>Ask anything. Facts are looked up and checked; when they can't be, Aulvero says so.</Text>
-      <Text dimColor>
-        <Text color={BRAND}>@file</Text> to read a file · paste a link to read a page · <Text color={BRAND}>/help</Text> for commands
-      </Text>
     </Box>
   );
 }
