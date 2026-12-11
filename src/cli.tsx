@@ -8,9 +8,11 @@
 //   aulvero update                install the newest Aulvero
 //   aulvero config [get|set]      settings
 //   aulvero doctor                check the installation
+//   aulvero delete                remove Aulvero from this computer
 //   aulvero live                  practise for CAM (the Continuous Autonomous Model)
 
 import { fstatSync } from "node:fs";
+import { createInterface } from "node:readline/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -26,7 +28,8 @@ import { route } from "./router.js";
 import { NoModelError, Runtime } from "./runtime.js";
 import { lastSession, type Session } from "./session.js";
 import { App } from "./ui/App.js";
-import { agentNotice, autoUpdateDisabled, checkAgent, pendingUpdate, scriptInstall, selfUpdate, versionLabel } from "./updates.js";
+import { planDelete, runDelete, tilde } from "./uninstall.js";
+import { agentNotice, autoUpdateDisabled, checkAgent, installedGlobally, pendingUpdate, scriptInstall, selfUpdate, versionLabel } from "./updates.js";
 import { VERSION } from "./version.js";
 
 const HELP = `Aulvero ${VERSION}: a small AI assistant that runs on your computer and checks its answers.
@@ -55,6 +58,7 @@ Commands
   aulvero update                 install the newest Aulvero
   aulvero config                 show settings   (config set <key> <value>)
   aulvero doctor                 check the installation
+  aulvero delete                 remove Aulvero from this computer (asks about your files)
   aulvero live [--once]          practise for CAM, the self-improving Aulvero (see aulvero-cam)
 
 Files: ${HOME}   ·   https://aulvero.github.io`;
@@ -318,6 +322,48 @@ practice where it is weakest. Only CAM's tasks are answered: never your conversa
   });
 }
 
+async function deleteCommand(args: string[]): Promise<number> {
+  let withData: boolean | null = null;
+  for (const x of args) {
+    if (x === "--all" || x === "--purge") withData = true;
+    else if (x === "--keep-data") withData = false;
+    else if (x === "-h" || x === "--help") {
+      console.log(`aulvero delete [--all | --keep-data]
+
+Removes Aulvero from this computer: the program (installed with install.sh or npm) and the
+aulvero command. Then asks whether to delete your settings, conversations and downloaded
+models in ${tilde(HOME)} too.
+  --all         delete them too, without asking
+  --keep-data   keep them, without asking`);
+      return 0;
+    } else fail(`unknown option ${x} (aulvero delete --help)`);
+  }
+  const install = scriptInstall();
+  const plan = planDelete({ install, npmGlobal: !install && installedGlobally(), dataDir: HOME });
+  if (plan.how === "none") {
+    console.log("This Aulvero wasn't installed with install.sh or npm (a copy of the source code?): there is no program to remove.");
+  }
+  if (withData === null) {
+    if (plan.data && process.stdin.isTTY && process.stdout.isTTY) {
+      const rl = createInterface({ input: process.stdin, output: process.stdout });
+      const answer = await rl.question(
+        `Also delete your settings, conversations and downloaded models in ${tilde(plan.data)} (${bytes(folderSize(plan.data))})? [y/N] `,
+      );
+      rl.close();
+      withData = /^y(es)?$/i.test(answer.trim());
+    } else withData = false;
+  }
+  const result = runDelete(plan, install, withData);
+  for (const p of result.removed) console.log(`  removed ${tilde(p)}`);
+  if (!result.ok) {
+    process.stderr.write(`aulvero: ${result.message}\n`);
+    return 1;
+  }
+  if (plan.how !== "none") console.log("\x1b[32m✓\x1b[0m Aulvero is deleted.");
+  if (plan.data && !withData) console.log(`  Your settings, conversations and models are still in ${tilde(plan.data)} (to delete them: rm -rf ${tilde(plan.data)}).`);
+  return 0;
+}
+
 // ------------------------------------------------------------------ main
 
 async function main(): Promise<number> {
@@ -328,6 +374,7 @@ async function main(): Promise<number> {
   if (sub === "config") return configCommand(argv.slice(1));
   if (sub === "doctor") return doctorCommand();
   if (sub === "live") return liveCommand(argv.slice(1));
+  if (sub === "delete" || sub === "uninstall") return deleteCommand(argv.slice(1));
 
   const args = parseArgs(argv);
   const question = args.rest.join(" ").trim();

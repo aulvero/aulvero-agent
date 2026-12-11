@@ -18,6 +18,8 @@ time `main` passes its tests, and Aulvero checks for a new release (and new mode
 starts, then updates itself when you quit. Options, after `| bash -s --`: `--version 0.1.3` to
 install (or go back to) a given release, `--ref main` to build from the source code, `--uninstall`
 to remove Aulvero.
+To remove it, type `aulvero delete`: it removes the program and asks whether to delete your
+settings, conversations and models in `~/.aulvero` too (`--all` or `--keep-data` to answer ahead).
 With Node.js 22+, `npm install -g aulvero` works too.
 
 Aulvero runs the open [Aulvero models](https://aulvero.github.io/models/aulvero-1/) (Heron, Kestrel)
