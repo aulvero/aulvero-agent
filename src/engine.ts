@@ -77,9 +77,14 @@ export class Engine {
       if (!existsSync(join(model.id, "onnx", onnxFile(dtype)))) {
         throw new Error(`${model.id} has no onnx/${onnxFile(dtype)}. Export the model to ONNX first (see README).`);
       }
+    } else if (process.env.AULVERO_OFFLINE === "1") {
+      // Offline: read the downloaded copy, which the cache keeps as <models>/<org>/<name>/.
+      env.allowLocalModels = true;
+      env.allowRemoteModels = false;
+      env.localModelPath = paths.models + "/";
     } else {
       env.allowLocalModels = false;
-      env.allowRemoteModels = process.env.AULVERO_OFFLINE !== "1";
+      env.allowRemoteModels = true;
     }
 
     const files = new Map<string, { loaded: number; total: number }>();
