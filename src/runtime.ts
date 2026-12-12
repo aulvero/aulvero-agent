@@ -2,8 +2,9 @@
 // settings, the model (downloaded on first use), and the agent.
 
 import { Agent } from "./agent.js";
-import { loadSettings, State, type Settings } from "./config.js";
+import { HOME, loadSettings, State, type Settings } from "./config.js";
 import { chooseDtype, Engine, type Progress } from "./engine.js";
+import { builtinHarness, harnessLocation, inspectHarness, type Harness } from "./harness.js";
 import { FAMILIES, isDownloaded, repoInfo, resolveModel, type Resolved } from "./models.js";
 import { recordInstall } from "./updates.js";
 
@@ -28,14 +29,20 @@ export class Runtime {
   model!: Resolved;
   /** The model asked for, loaded or not (for update checks and messages). */
   wanted?: Resolved;
+  harness: Harness;
+  /** Why the configured harness wasn't used (it is invalid): the built-in one runs instead. */
+  harnessProblem = "";
 
   constructor(options: StartOptions = {}) {
     this.settings = loadSettings();
     if (options.web !== undefined) this.settings.web = options.web;
     if (options.language) this.settings.language = options.language;
     if (options.dtype) this.settings.dtype = options.dtype;
+    const h = resolveHarness(this.settings);
+    this.harness = h.harness;
+    this.harnessProblem = h.problem;
     // Usable before any model is loaded: maths and the date need no model.
-    this.agent = new Agent(null, this.settings);
+    this.agent = new Agent(null, this.settings, process.cwd(), this.harness);
   }
 
   get dtype(): string {
@@ -72,7 +79,7 @@ export class Runtime {
     this.engine = engine;
     this.model = model;
     const history = this.agent.history();
-    this.agent = new Agent(engine, this.settings);
+    this.agent = new Agent(engine, this.settings, process.cwd(), this.harness);
     this.agent.restore(history);
     if (old && old !== engine) await old.dispose();
   }
@@ -81,6 +88,15 @@ export class Runtime {
     this.settings = settings;
     this.agent?.update(settings);
   }
+}
+
+/** The harness the settings point at; an invalid one is reported and the built-in one used. */
+export function resolveHarness(settings: Settings): { harness: Harness; dir: string | null; problem: string } {
+  const dir = harnessLocation(settings.harness, HOME);
+  if (!dir) return { harness: builtinHarness(), dir: null, problem: "" };
+  const { harness, check } = inspectHarness(dir);
+  if (!harness) return { harness: builtinHarness(), dir, problem: `${dir}: ${check.errors[0]}` };
+  return { harness, dir, problem: "" };
 }
 
 export function explainLoadError(model: Resolved, err: Error): string {

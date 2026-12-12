@@ -10,8 +10,10 @@
 //   aulvero doctor                check the installation
 //   aulvero delete                remove Aulvero from this computer
 //   aulvero live                  practise for CAM (the Continuous Autonomous Model)
+//   aulvero bench                 answer a file of tasks through the harness (for CAM)
+//   aulvero harness               show, check or create a harness folder
 
-import { fstatSync } from "node:fs";
+import { existsSync, fstatSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -22,10 +24,13 @@ import { HOME, loadSettings, paths, saveSettings, setSetting, SETTING_HELP, Stat
 import { logoAnsi } from "./logo.js";
 import { cacheFolder, folderSize, installed, listRemote, newestChat, removeModel, resolveModel } from "./models.js";
 import { chooseDtype, Engine } from "./engine.js";
+import { Agent } from "./agent.js";
+import { readTasks, runBench } from "./bench.js";
+import { builtinHarness, camHarness, inspectHarness, loadHarness, writeHarness, type Harness } from "./harness.js";
 import { runLive } from "./live.js";
 import { printAnswer } from "./print.js";
 import { route } from "./router.js";
-import { NoModelError, Runtime } from "./runtime.js";
+import { NoModelError, resolveHarness, Runtime } from "./runtime.js";
 import { lastSession, type Session } from "./session.js";
 import { App } from "./ui/App.js";
 import { planDelete, runDelete, tilde } from "./uninstall.js";
@@ -60,6 +65,8 @@ Commands
   aulvero doctor                 check the installation
   aulvero delete                 remove Aulvero from this computer (asks about your files)
   aulvero live [--once]          practise for CAM, the self-improving Aulvero (see aulvero-cam)
+  aulvero harness [check|init]   the harness in use: prompts, skills and middleware (see --help)
+  aulvero bench                  answer a file of tasks through the harness (used by CAM)
 
 Files: ${HOME}   ·   https://aulvero.github.io`;
 
@@ -265,6 +272,9 @@ async function doctorCommand(): Promise<number> {
     check("Wikidata", "https://www.wikidata.org/w/api.php"),
     install ? check("GitHub", "https://api.github.com/") : check("npm registry", "https://registry.npmjs.org/aulvero/latest"),
   ]);
+  const h = resolveHarness(settings);
+  if (h.problem) bad(`Harness ${h.problem} (the built-in one is used)`);
+  else ok(`Harness: ${h.dir ? `${h.harness.version} from ${tilde(h.dir)}` : "built-in"}`);
   settings.web ? ok("Lookups on: answers are checked") : warn("Lookups off: answers are not checked (aulvero config set web on)");
   settings.braveApiKey || settings.searxngUrl ? ok("Web search configured") : console.log("  · Web search: Wikipedia and Wikidata (add braveApiKey or searxngUrl for the whole web)");
   const notice = await agentNotice(state, true);
@@ -276,18 +286,24 @@ async function liveCommand(args: string[]): Promise<number> {
   let exchange = process.env.CAM_EXCHANGE ?? join(homedir(), ".aulvero-cam", "exchange");
   let once = false;
   let dtype = "auto";
+  let mode: "harness" | "bare" | "auto" = "auto";
   for (let i = 0; i < args.length; i++) {
     const x = args[i];
     if (x === "--exchange") exchange = args[++i] ?? fail("--exchange needs a folder");
     else if (x === "--once") once = true;
+    else if (x === "--harness") mode = "harness";
+    else if (x === "--bare") mode = "bare";
     else if (x === "--dtype") dtype = args[++i] ?? fail("--dtype needs a value");
     else if (x === "-h" || x === "--help") {
-      console.log(`aulvero live [--exchange DIR] [--once] [--dtype auto|fp32|q8|q4]
+      console.log(`aulvero live [--exchange DIR] [--once] [--harness | --bare] [--dtype auto|fp32|q8|q4]
 
 Answers the practice tasks CAM hands out in its exchange folder (default
 ~/.aulvero-cam/exchange, or $CAM_EXCHANGE) with the live model, and asks CAM for more
 practice where it is weakest. Only CAM's tasks are answered: never your conversations.
---once stops when no task is waiting.`);
+--once     stop when no task is waiting
+--harness  answer through the whole agent with CAM's live harness (what people get)
+--bare     the model alone, greedy (what the weights' gate measures)
+           Without either, CAM decides (exchange/harness.json "practise").`);
       return 0;
     } else fail(`unknown option ${x} (aulvero live --help)`);
   }
@@ -311,6 +327,42 @@ practice where it is weakest. Only CAM's tasks are answered: never your conversa
     load: async (live) => {
       const model = resolveModel(live.export!);
       const engine = await Engine.load(model, await chooseDtype(model, dtype));
+      const pointer = (() => {
+        try {
+          return JSON.parse(readFileSync(join(exchange, "harness.json"), "utf8"));
+        } catch {
+          return {};
+        }
+      })();
+      if (mode === "harness" || (mode === "auto" && pointer.practise === "harness")) {
+        // The harness is re-read for every task: a harness CAM promotes mid-batch is used at once.
+        const settings = { ...loadSettings(), web: false, temperature: 0 };
+        const agent = new Agent(engine, settings, process.cwd(), builtinHarness());
+        let loadedFrom = "";
+        const current = (): Harness => {
+          const dir = camHarness(exchange);
+          if (dir && dir !== loadedFrom) {
+            try {
+              agent.setHarness(loadHarness(dir));
+              loadedFrom = dir;
+            } catch (err) {
+              console.error(`  harness ${dir} is not valid: ${(err as Error).message}`);
+            }
+          }
+          return agent.harness;
+        };
+        console.log(`  answering through the harness (${current().version})`);
+        return {
+          answer: async (messages, signal) => {
+            const h = current();
+            settings.maxNewTokens = h.knobs.taskMaxNewTokens;
+            agent.update(settings);
+            const a = await agent.solve(messages, { signal });
+            return { response: a.text, harness: h.version, trace: a.trace ?? { mode: a.plan.mode, verdict: a.verdict } };
+          },
+          dispose: () => engine.dispose(),
+        };
+      }
       return {
         // Greedy, no repetition penalty, the same length budget as CAM's gate: the
         // answers CAM scores are the answers the model really gives.
@@ -320,6 +372,111 @@ practice where it is weakest. Only CAM's tasks are answered: never your conversa
       };
     },
   });
+}
+
+async function benchCommand(args: string[]): Promise<number> {
+  let model = "";
+  let tasksPath = "";
+  let out = "";
+  let harnessArg = "";
+  let dtype = "auto";
+  let maxNewTokens = 0;
+  for (let i = 0; i < args.length; i++) {
+    const x = args[i];
+    const value = () => args[++i] ?? fail(`${x} needs a value`);
+    if (x === "--model" || x === "-m") model = value();
+    else if (x === "--tasks") tasksPath = value();
+    else if (x === "--out") out = value();
+    else if (x === "--harness") harnessArg = value();
+    else if (x === "--dtype") dtype = value();
+    else if (x === "--max-new-tokens") maxNewTokens = Number(value());
+    else if (x === "-h" || x === "--help") {
+      console.log(`aulvero bench --model M --tasks tasks.jsonl --out answers.jsonl [--harness DIR|builtin]
+               [--dtype auto|fp32|q8|q4] [--max-new-tokens N]
+
+Answers every task through the whole agent: router, harness (prompts, skills, middleware)
+and model, offline and greedy. tasks.jsonl rows are {"id", "messages"}; each answer is
+appended to answers.jsonl as {"id", "response", "verdict", "trace", "ms"}, so a stopped run
+resumes. The answer length is the harness's taskMaxNewTokens unless --max-new-tokens.`);
+      return 0;
+    } else fail(`unknown option ${x} (aulvero bench --help)`);
+  }
+  if (!model || !tasksPath || !out) fail("bench needs --model, --tasks and --out (aulvero bench --help)");
+  let harness: Harness;
+  try {
+    harness = !harnessArg || harnessArg === "builtin" ? builtinHarness() : loadHarness(harnessArg);
+  } catch (err) {
+    fail((err as Error).message);
+  }
+  const tasks = readTasks(tasksPath);
+  const resolved = resolveModel(model);
+  const engine = await Engine.load(resolved, await chooseDtype(resolved, dtype));
+  const settings: Settings = { ...loadSettings(), web: false, temperature: 0, maxNewTokens: maxNewTokens || harness.knobs.taskMaxNewTokens };
+  const agent = new Agent(engine, settings, process.cwd(), harness);
+  const controller = new AbortController();
+  process.on("SIGTERM", () => controller.abort());
+  process.on("SIGINT", () => controller.abort());
+  console.error(`bench: ${tasks.length} tasks, model ${resolved.name}, harness ${harness.version}`);
+  try {
+    const r = await runBench({
+      tasks,
+      out,
+      signal: controller.signal,
+      log: (l) => console.error(`  ${l}`),
+      solve: async (messages, signal) => {
+        const a = await agent.solve(messages, { signal });
+        return { response: a.text, verdict: a.verdict, trace: a.trace ?? { harness: harness.version, mode: a.plan.mode } };
+      },
+    });
+    console.error(`bench: ${r.answered} answered, ${r.skipped} already done, ${r.failed} failed`);
+    return controller.signal.aborted ? 130 : 0;
+  } finally {
+    await engine.dispose();
+  }
+}
+
+async function harnessCommand(args: string[]): Promise<number> {
+  const sub = args[0] ?? "show";
+  if (sub === "-h" || sub === "--help" || sub === "help") {
+    console.log(`aulvero harness                 the harness in use and where it comes from
+aulvero harness check DIR [--json]   validate a harness folder (exit 1 if invalid)
+aulvero harness init DIR        write the built-in harness to DIR, to edit or to give to CAM
+
+A harness is what surrounds the model: the system prompt (prompts/), skills loaded only
+when a message calls for them (skills/<name>/SKILL.md), knobs and middleware switches
+(harness.json). Which one is used: $AULVERO_HARNESS, the harness setting, ~/.aulvero/harness,
+then the one CAM made live, else the built-in one.`);
+    return 0;
+  }
+  if (sub === "check") {
+    const dir = args[1] ?? fail("harness check needs a folder");
+    const { check } = inspectHarness(dir);
+    if (args.includes("--json")) console.log(JSON.stringify(check));
+    else {
+      for (const e of check.errors) console.log(`  \x1b[31m✗\x1b[0m ${e}`);
+      for (const w of check.warnings) console.log(`  \x1b[33m!\x1b[0m ${w}`);
+      if (check.ok) console.log(`  \x1b[32m✓\x1b[0m valid · ~${check.alwaysOnTokens} always-on tokens · skills: ${check.skills.join(", ") || "none"}`);
+    }
+    return check.ok ? 0 : 1;
+  }
+  if (sub === "init") {
+    const dir = args[1] ?? fail("harness init needs a folder");
+    if (existsSync(join(dir, "harness.json"))) fail(`${dir} already has a harness`);
+    writeHarness(dir);
+    console.log(`Wrote the built-in harness to ${dir}`);
+    return 0;
+  }
+  if (sub === "show") {
+    const h = resolveHarness(loadSettings());
+    if (h.problem) console.log(`Configured harness is invalid, using the built-in one: ${h.problem}`);
+    const hv = h.harness;
+    console.log(`Harness ${hv.version}${h.dir ? ` from ${h.dir}` : " (built-in)"}`);
+    console.log(`  middleware: ${Object.entries(hv.middleware).filter(([, on]) => on).map(([k]) => k).join(", ") || "none"}`);
+    console.log(`  skills: ${hv.skills.map((sk) => `${sk.name}${sk.examples.length ? ` (${sk.examples.length} examples)` : ""}`).join(", ") || "none"}`);
+    console.log(`  knobs: ${Object.entries(hv.knobs).map(([k, v]) => `${k}=${v}`).join(" ")}`);
+    return 0;
+  }
+  fail(`unknown harness command ${sub} (aulvero harness --help)`);
 }
 
 async function deleteCommand(args: string[]): Promise<number> {
@@ -374,6 +531,8 @@ async function main(): Promise<number> {
   if (sub === "config") return configCommand(argv.slice(1));
   if (sub === "doctor") return doctorCommand();
   if (sub === "live") return liveCommand(argv.slice(1));
+  if (sub === "bench") return benchCommand(argv.slice(1));
+  if (sub === "harness") return harnessCommand(argv.slice(1));
   if (sub === "delete" || sub === "uninstall") return deleteCommand(argv.slice(1));
 
   const args = parseArgs(argv);

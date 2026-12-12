@@ -21,6 +21,8 @@ export interface GenerateOptions {
   maxNewTokens: number;
   temperature: number;
   repetitionPenalty?: number;
+  /** Start of the answer, already written: the model continues it (the result excludes it). */
+  prefix?: string;
   onText?: (text: string) => void;
   signal?: AbortSignal;
 }
@@ -120,7 +122,14 @@ export class Engine {
     return this.encode(messages).input_ids.dims[1];
   }
 
-  private encode(messages: Message[]): any {
+  private encode(messages: Message[], prefix?: string): any {
+    if (prefix) {
+      // The prompt as text, then the start of the answer, tokenized together.
+      const head = this.tokenizer.chat_template
+        ? this.tokenizer.apply_chat_template(messages, { add_generation_prompt: true, tokenize: false })
+        : messages.map((m) => `<|im_start|>${m.role}\n${m.content}<|im_end|>\n`).join("") + "<|im_start|>assistant\n";
+      return this.tokenizer(String(head) + prefix, { add_special_tokens: false });
+    }
     if (this.tokenizer.chat_template) {
       return this.tokenizer.apply_chat_template(messages, { add_generation_prompt: true, return_dict: true });
     }
@@ -131,7 +140,7 @@ export class Engine {
 
   async generate(messages: Message[], options: GenerateOptions): Promise<string> {
     const { TextStreamer, InterruptableStoppingCriteria } = this.lib;
-    const inputs = this.encode(messages);
+    const inputs = this.encode(messages, options.prefix);
     const promptLength = inputs.input_ids.dims[1];
     const maxNewTokens = Math.max(16, Math.min(options.maxNewTokens, this.contextLength - promptLength));
     const stopper = new InterruptableStoppingCriteria();
@@ -160,7 +169,8 @@ export class Engine {
       });
       const tokens = output.slice ? output.slice(null, [promptLength, null]) : output;
       const text = this.tokenizer.batch_decode(tokens, { skip_special_tokens: true })[0] ?? streamed;
-      return text.trim();
+      // A continuation keeps its leading space ("= 24" + " apples").
+      return options.prefix ? text.trimEnd() : text.trim();
     } finally {
       options.signal?.removeEventListener("abort", onAbort);
     }

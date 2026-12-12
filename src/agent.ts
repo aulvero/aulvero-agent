@@ -8,6 +8,17 @@
 
 import type { Settings } from "./config.js";
 import type { Engine, Message } from "./engine.js";
+import { builtinHarness, closestExamples, renderSystem, triggeredSkills, type Harness } from "./harness.js";
+import {
+  concludeAnswer,
+  countWrongEquations,
+  cutLoop,
+  detectConstraints,
+  enforce,
+  fixArithmetic,
+  hasAnswerMark,
+  isWordProblem,
+} from "./middleware.js";
 import {
   abstains,
   buildContext,
@@ -38,6 +49,35 @@ export interface Answer {
   /** The text was already streamed to the screen. */
   streamed: boolean;
   plan: Plan;
+  /** What the harness did for this answer (for CAM: which skills, which fixes, what went wrong). */
+  trace?: Trace;
+}
+
+/**
+ * The trajectory of one conversation answer, in a form CAM can read: what was loaded, what
+ * the model's first draft got wrong (measured even when the middleware is off), and what the
+ * middleware changed.
+ */
+export interface Trace {
+  harness: string;
+  mode: Plan["mode"];
+  skills: string[];
+  shots: number;
+  promptTokens: number;
+  outputTokens: number;
+  /** The draft used its whole length budget (it may not have concluded). */
+  truncated: boolean;
+  wordProblem: boolean;
+  answerMarked: boolean;
+  /** Arithmetic results in the draft that a calculator says are wrong. */
+  wrongEquations: number;
+  /** Formatting the message asked for, and what the draft didn't respect. */
+  constraints: string[];
+  unmet: string[];
+  /** The draft repeated itself. */
+  loop: boolean;
+  /** What the middleware changed. */
+  fixes: string[];
 }
 
 export type AgentEvent =
@@ -64,10 +104,9 @@ interface Turn {
   sources: Source[];
 }
 
+// The conversation system prompt lives in the harness (prompts/system.<lang>.md).
 const T = {
   en: {
-    system: (model: string, date: string) =>
-      `You are Aulvero, a small AI assistant made by the Aulvero team, running privately on the user's computer (model: ${model}). Today is ${date}. Answer in English, clearly and briefly. You can make mistakes: when you are not sure of a fact, say so instead of guessing.`,
     groundedSystem: (date: string) =>
       `You are Aulvero, a careful assistant. Today is ${date}. You answer questions only with facts from the sources you are given, and you cite them.`,
     instruction: `Answer the question in English in one to three sentences, using only facts written in the sources above. Cite the sources like [1]. If the sources don't contain the answer, reply exactly: "The sources don't say."`,
@@ -81,8 +120,6 @@ const T = {
     dontSay: "The sources I found don't answer this.",
   },
   fr: {
-    system: (model: string, date: string) =>
-      `Tu es Aulvero, un petit assistant IA créé par l'équipe Aulvero, qui fonctionne en privé sur l'ordinateur de l'utilisateur (modèle : ${model}). Nous sommes le ${date}. Réponds en français, clairement et brièvement. Tu peux te tromper : si tu n'es pas sûr d'un fait, dis-le au lieu de deviner.`,
     groundedSystem: (date: string) =>
       `Tu es Aulvero, un assistant rigoureux. Nous sommes le ${date}. Tu réponds uniquement avec des faits tirés des sources fournies, et tu les cites.`,
     instruction: `Réponds à la question en français, en une à trois phrases, uniquement avec des faits écrits dans les sources ci-dessus. Cite les sources comme ceci : [1]. Si les sources ne contiennent pas la réponse, réponds exactement : « Les sources ne le disent pas. »`,
@@ -106,11 +143,6 @@ function clockAnswer(lang: Lang): string {
   const time = now.toLocaleTimeString(lang === "fr" ? "fr-FR" : "en-GB", { hour: "2-digit", minute: "2-digit" });
   return lang === "fr" ? `Nous sommes le ${today("fr")}, il est ${time}.` : `It's ${today("en")}, ${time}.`;
 }
-
-/** A quote must contain this share of the question's words... */
-const MIN_QUOTE_COVERAGE = 0.5;
-/** ...and more when the model itself found no answer in the sources. */
-const MIN_QUOTE_AFTER_ABSTAIN = 0.75;
 
 /** For an answer without [n] citations: the sources whose passages share the most with it. */
 function supporting(answer: string, context: Context, max = 3): Source[] {
@@ -139,12 +171,46 @@ export class Agent {
   private turns: Turn[] = [];
   private approved = new Set<string>();
   private toolIds = 0;
+  /** System messages of a task being solved (CAM practice), added to the harness's prompt. */
+  private taskSystem = "";
 
   constructor(
     private engineOrNull: Engine | null,
     private settings: Settings,
     private cwd = process.cwd(),
+    private harnessValue: Harness = builtinHarness(),
   ) {}
+
+  get harness(): Harness {
+    return this.harnessValue;
+  }
+
+  setHarness(h: Harness): void {
+    this.harnessValue = h;
+  }
+
+  /**
+   * Answer one practice or benchmark task ({role, content} messages) from a fresh start,
+   * through the whole harness, like a person's question.
+   */
+  async solve(messages: Message[], options: TurnOptions = {}): Promise<Answer> {
+    this.reset();
+    const turns = messages.filter((m) => m.role !== "system");
+    const last = turns[turns.length - 1];
+    if (!last || last.role !== "user") throw new Error("a task ends with a user message");
+    const history: { user: string; assistant: string }[] = [];
+    for (let i = 0; i + 1 < turns.length - 1; i += 2) {
+      if (turns[i].role === "user" && turns[i + 1].role === "assistant") history.push({ user: turns[i].content, assistant: turns[i + 1].content });
+    }
+    this.restore(history);
+    this.taskSystem = messages.filter((m) => m.role === "system").map((m) => m.content.trim()).filter(Boolean).join("\n\n");
+    try {
+      return await this.respond(last.content, options);
+    } finally {
+      this.taskSystem = "";
+      this.reset();
+    }
+  }
 
   get modelName(): string {
     return this.engineOrNull?.name ?? "";
@@ -304,7 +370,8 @@ export class Agent {
   }
 
   private systemPrompt(lang: Lang): string {
-    return T[lang].system(this.engine.name, today(lang));
+    const base = renderSystem(this.harnessValue, lang, this.engine.name, today(lang));
+    return this.taskSystem ? `${base}\n\n${this.taskSystem}` : base;
   }
 
   /** Recent turns that fit the budget, oldest first. */
@@ -322,26 +389,111 @@ export class Agent {
 
   private async chat(plan: Plan, message: string, facts: string[], options: TurnOptions): Promise<Answer> {
     const t = T[plan.lang];
+    const h = this.harnessValue;
     const ctx = Math.min(this.engine.contextLength, 4096);
     const reserve = Math.min(this.settings.maxNewTokens, Math.floor(ctx / 3));
     let content = message;
     if (facts.length) content += `\n\n${t.calc}:\n${facts.join("\n")}`;
-    const system = this.systemPrompt(plan.lang);
-    const fixed = this.engine.countTokens(system) + this.engine.countTokens(content) + 20;
+
+    // Skills and their worked examples: loaded only when the message calls for them, and only
+    // within their share of the context (a small model's context is precious).
+    let system = this.systemPrompt(plan.lang);
+    const skillBudget = Math.floor(ctx * h.knobs.maxSkillShare);
+    let skillTokens = 0;
+    const loaded: string[] = [];
+    const shots: Message[] = [];
+    for (const skill of triggeredSkills(h, message)) {
+      const cost = this.engine.countTokens(skill.body) + 4;
+      if (skillTokens + cost > skillBudget) continue;
+      system += `\n\n${skill.body}`;
+      skillTokens += cost;
+      loaded.push(skill.name);
+      for (const ex of closestExamples(skill, message, skill.shots)) {
+        const exCost = this.engine.countTokens(ex.user) + this.engine.countTokens(ex.assistant) + 10;
+        if (skillTokens + exCost > skillBudget) break;
+        shots.push({ role: "user", content: ex.user }, { role: "assistant", content: ex.assistant });
+        skillTokens += exCost;
+      }
+    }
+
+    const fixed = this.engine.countTokens(system) + skillTokens + this.engine.countTokens(content) + 20;
     const messages: Message[] = [
       { role: "system", content: system },
+      ...shots,
       ...this.historyMessages(Math.max(0, ctx - reserve - fixed), 6),
-      { role: "user", content: this.fitText(content, ctx - reserve - this.engine.countTokens(system) - 20) },
+      { role: "user", content: this.fitText(content, ctx - reserve - this.engine.countTokens(system) - skillTokens - 20) },
     ];
     options.onEvent?.({ type: "status", text: "thinking" });
-    const text = await this.engine.generate(messages, {
+    const penalty = h.knobs.chatRepetitionPenalty;
+    const draft = await this.engine.generate(messages, {
       maxNewTokens: reserve,
       temperature: this.settings.temperature,
-      repetitionPenalty: 1.1,
+      repetitionPenalty: penalty,
       signal: options.signal,
       onText: (chunk) => options.onEvent?.({ type: "text", text: chunk }),
     });
-    return { text, verdict: plan.unverifiable ? "unverified" : "chat", sources: [], unsupported: [], streamed: true, plan };
+
+    // What the draft got wrong, measured whether or not the middleware is on.
+    const constraints = detectConstraints(message);
+    const outputTokens = this.engine.countTokens(draft);
+    const trace: Trace = {
+      harness: h.version,
+      mode: plan.mode,
+      skills: loaded,
+      shots: shots.length / 2,
+      promptTokens: this.engine.countMessages(messages),
+      outputTokens,
+      truncated: outputTokens >= reserve - 2,
+      wordProblem: isWordProblem(message),
+      answerMarked: hasAnswerMark(draft),
+      wrongEquations: countWrongEquations(draft),
+      constraints: constraints.map((c) => c.name),
+      unmet: constraints.filter((c) => !c.satisfied(draft)).map((c) => c.name),
+      loop: cutLoop(draft).cut,
+      fixes: [],
+    };
+
+    const cont = (prefix: string, n: number) =>
+      this.engine.generate(messages, { prefix, maxNewTokens: n, temperature: 0, repetitionPenalty: penalty, signal: options.signal });
+    const ask = (instruction: string, n: number) =>
+      this.engine.generate(
+        [
+          { role: "system", content: this.systemPrompt(plan.lang) },
+          { role: "user", content: instruction },
+        ],
+        { maxNewTokens: n, temperature: 0, repetitionPenalty: penalty, signal: options.signal },
+      );
+
+    let text = draft;
+    const mw = h.middleware;
+    if (mw.loopGuard) {
+      const cut = cutLoop(text);
+      if (cut.cut) {
+        text = cut.text;
+        trace.fixes.push("loop: cut a repeated passage");
+      }
+    }
+    if (mw.calc && trace.wrongEquations > 0) {
+      options.onEvent?.({ type: "status", text: "checking the arithmetic" });
+      const left = (prefix: string) => Math.max(32, reserve - this.engine.countTokens(prefix));
+      const res = await fixArithmetic(text, (prefix) => cont(prefix, left(prefix)), h.knobs.maxCalcFixes, reserve);
+      text = res.text;
+      trace.fixes.push(...res.fixes.map((f) => `calc: ${f}`));
+      if (mw.loopGuard) text = cutLoop(text).text;
+    }
+    if (mw.finalAnswer && trace.wordProblem) {
+      const res = await concludeAnswer(text, (prefix, n) => cont(prefix, n));
+      if (res.added) {
+        text = res.text;
+        trace.fixes.push("finalAnswer: stated the answer");
+      }
+    }
+    if (mw.format && constraints.length) {
+      const res = await enforce(text, constraints, ask);
+      text = res.text;
+      trace.fixes.push(...res.fixed.map((f) => `format: ${f}`));
+    }
+    return { text, verdict: plan.unverifiable ? "unverified" : "chat", sources: [], unsupported: [], streamed: true, plan, trace };
   }
 
   /** Cut a message that is too long for the context (keeps the start and the end). */
@@ -377,7 +529,7 @@ export class Agent {
       const list = context.sources.filter((s) => numbers.has(s.number ?? 0));
       return list.length ? list : supporting(text, context);
     };
-    const quote = (unsupported: string[], minCoverage = MIN_QUOTE_COVERAGE): Answer => {
+    const quote = (unsupported: string[], minCoverage = this.harnessValue.knobs.minQuoteCoverage): Answer => {
       const quoted = extractiveAnswer(plan.query, context);
       if (process.env.AULVERO_DEBUG) {
         console.error(`[quote cov ${quoted.coverage.toFixed(2)} typed ${quoted.typed}] ${quoted.text}`);
@@ -406,7 +558,7 @@ export class Agent {
       if (abstains(text)) {
         // The model says the sources don't answer. A clear match in the sources is quoted
         // (word for word, so it can't be wrong); otherwise the fixed sentence, nothing invented.
-        const answer = quote([], MIN_QUOTE_AFTER_ABSTAIN);
+        const answer = quote([], this.harnessValue.knobs.minQuoteAfterAbstain);
         return answer.verdict === "quoted" ? answer : { ...answer, text: t.dontSay };
       }
       if (copiesSource(text, context)) return quote([]);
