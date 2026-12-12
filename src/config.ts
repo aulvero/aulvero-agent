@@ -40,6 +40,8 @@ export interface Settings {
   braveApiKey: string;
   /** optional SearXNG instance with the JSON API enabled, e.g. http://localhost:8080 */
   searxngUrl: string;
+  /** auto (yours in ~/.aulvero/harness, else the one CAM made live, else built-in), builtin, or a folder */
+  harness: string;
 }
 
 export const DEFAULTS: Settings = {
@@ -53,6 +55,7 @@ export const DEFAULTS: Settings = {
   dtype: "auto",
   braveApiKey: "",
   searxngUrl: "",
+  harness: "auto",
 };
 
 export const SETTING_HELP: Record<keyof Settings, string> = {
@@ -66,6 +69,7 @@ export const SETTING_HELP: Record<keyof Settings, string> = {
   dtype: "auto, fp32, fp16, q8 or q4",
   braveApiKey: "Brave Search API key, for full web search",
   searxngUrl: "your SearXNG instance, for full web search",
+  harness: "auto, builtin or a harness folder (prompts, skills, middleware)",
 };
 
 function readJson(path: string): Record<string, unknown> {

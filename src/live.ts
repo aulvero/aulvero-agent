@@ -10,6 +10,7 @@
 //   exchange/model.json              CAM -> here   which model is live (its ONNX folder)
 //   exchange/control.json            CAM -> here   {"stopped", "frozen"}
 //   exchange/progress.json           CAM -> here   success rate per kind (no answers)
+//   exchange/harness.json            CAM -> here   which harness is live, and whether practice uses it
 //
 // Only CAM's tasks are answered here: people's conversations are never part of it.
 
@@ -23,8 +24,15 @@ export interface LiveModel {
   export: string | null;
 }
 
+/** An answer through the harness carries the harness version and what it did (its trace). */
+export interface Answered {
+  response: string;
+  harness?: string;
+  trace?: unknown;
+}
+
 export interface Answerer {
-  answer(messages: Message[], signal?: AbortSignal): Promise<string>;
+  answer(messages: Message[], signal?: AbortSignal): Promise<string | Answered>;
   dispose(): Promise<void>;
 }
 
@@ -226,7 +234,7 @@ async function answerBatch(
     // Answers from an older model: redo the batch with the live one.
     writeAtomic(partialPath, answered.map((r) => JSON.stringify(r) + "\n").join(""));
   }
-  const have = new Set(answered.map((r) => r.task_id));
+  const have = new Set(answered.map((r) => r.task_id as string));
   for (const task of tasks) {
     if (have.has(task.task_id)) continue;
     if (o.signal?.aborted || control().stopped) return null;
@@ -234,16 +242,19 @@ async function answerBatch(
     if (live?.version !== current.model.version) return null; // a new model went live: reload first
     if (!Array.isArray(task.messages) || typeof task.task_id !== "string") continue;
     const messages: Message[] = task.messages.map((m: any) => ({ role: m.role, content: String(m.content) }));
-    let response: string;
+    let got: Answered;
     try {
-      response = await current.answerer.answer(messages, o.signal);
+      const a = await current.answerer.answer(messages, o.signal);
+      got = typeof a === "string" ? { response: a } : a;
     } catch (err) {
       if (o.signal?.aborted) return null;
       o.log(`${batch}: ${task.task_id} failed (${(err as Error).message}); answered as empty`);
-      response = "";
+      got = { response: "" };
     }
     if (o.signal?.aborted) return null;
-    const row = { task_id: task.task_id, response, model: current.model.version };
+    const row: Record<string, unknown> = { task_id: task.task_id, response: got.response, model: current.model.version };
+    if (got.harness) row.harness = got.harness;
+    if (got.trace) row.trace = got.trace;
     appendFileSync(partialPath, JSON.stringify(row) + "\n");
     answered.push(row);
     have.add(task.task_id);
